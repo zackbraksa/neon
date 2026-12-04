@@ -69,6 +69,7 @@ struct BackendSessionClient {
             case 401: message = "The Neon server rejected this access token. Check it and try again."
             case 404: message = "Update your Neon server to connect this device."
             case 429: message = "Too many connection attempts. Please try again shortly."
+            case 503: message = "Neon could not verify your key right now. Please retry."
             default: message = nil
             }
             throw BackendFailure(status: status, message: message)

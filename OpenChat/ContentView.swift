@@ -443,7 +443,10 @@ struct ChatView: View {
                 .contentShape(.rect)
                 .foregroundStyle(Color(white: 0.8)).accessibilityLabel("Chat options")
                 ComposerTextInput(text: Binding(get: { chat.draft }, set: { store.setDraft(id, text: $0) }),
-                                  focused: Binding(get: { composerFocused }, set: { composerFocused = $0 }),
+                                  focused: Binding(
+                                      get: { composerFocused && !drawerPresented && !transitioningOut },
+                                      set: { composerFocused = $0 && !drawerPresented && !transitioningOut }
+                                  ),
                                   hasContent: hasText, pasteImages: { store.pasteImages($0, to: id) }) {
                     guard store.selectedID == id else { return }
                     store.send(id)
