@@ -6,53 +6,56 @@ struct ModelPicker: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var search = ""
-    @State private var custom = ""
-    @State private var showCustom = false
     @State private var reordering = false
+    @State private var scope = Scope.all
     @AppStorage("favorite-model-ids") private var savedFavorites = "[]"
     @AppStorage("ollama-favorite-model-ids") private var savedLocalFavorites = "[]"
 
+    private enum Scope: Hashable {
+        case all, favorites, openRouter, ollama
+
+        func includes(_ model: RouterModel) -> Bool {
+            switch self {
+            case .all, .favorites: true
+            case .openRouter: !Ollama.isModel(model.id)
+            case .ollama: Ollama.isModel(model.id)
+            }
+        }
+    }
+
     private var favorites: ModelFavorites { ModelFavorites(ids: ModelFavorites(encoded: savedFavorites).ids + ModelFavorites(encoded: savedLocalFavorites).ids) }
-    private var customID: String { custom.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var favoriteModels: [RouterModel] { favorites.models(in: store.models, search: search) }
+    private var favoriteModels: [RouterModel] { favorites.models(in: store.models, search: search).filter(scope.includes) }
     private var catalogModels: [RouterModel] {
+        guard scope != .favorites else { return [] }
         let favoriteIDs = Set(favorites.ids)
         let catalog = [ModelFavorites.auto] + store.models.filter { $0.id != ModelFavorites.auto.id }
-        return catalog.filter { !favoriteIDs.contains($0.id) && ModelFavorites.matches($0, search: search) }
+        return catalog.filter { scope.includes($0) && !favoriteIDs.contains($0.id) && ModelFavorites.matches($0, search: search) }
     }
+
     var body: some View {
+        let favoriteModels = favoriteModels
+        let catalogModels = catalogModels
+        let openRouterModels = catalogModels.filter { !Ollama.isModel($0.id) }
+        let ollamaModels = catalogModels.filter { Ollama.isModel($0.id) }
+        let ollamaStatus = search.isEmpty && !store.models.contains { Ollama.isModel($0.id) }
+            ? store.ollamaCatalogError ?? "No installed models found. Install a model in Ollama, then refresh."
+            : nil
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text("Models").font(.title2.weight(.semibold))
-                Spacer()
-                Button { Task { await store.loadModels() } } label: {
-                    Image(systemName: "arrow.clockwise").frame(width: 44, height: 44).contentShape(.rect)
-                }.buttonStyle(.plain).accessibilityLabel("Refresh models").help("Refresh models")
-                Button { dismiss() } label: {
-                    Text("Done").frame(minWidth: 44, minHeight: 44).contentShape(.rect)
-                }
-                    .buttonStyle(.plain).font(ChatAppearance.headline)
-                    .keyboardShortcut(.cancelAction)
+            ModelPickerHeader(search: $search, refresh: { Task { await store.loadModels() } }, close: { dismiss() })
+            #if os(macOS)
+            Picker("Model catalog", selection: $scope) {
+                Text("All Models").tag(Scope.all)
+                Text("Favorites").tag(Scope.favorites)
+                Text("OpenRouter").tag(Scope.openRouter)
+                if store.ollamaAvailable { Text("Ollama").tag(Scope.ollama) }
             }
-            .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 8)
-            HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search models", text: $search)
-                    .textFieldStyle(.plain).autocorrectionDisabled()
-                    .frame(minHeight: 44)
-                    .accessibilityLabel("Search models")
-                if !search.isEmpty {
-                    Button { search = "" } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                            .frame(width: 44, height: 44)
-                            .contentShape(.rect)
-                    }.buttonStyle(.plain).accessibilityLabel("Clear model search")
-                }
-            }
-            .padding(.leading, 14).padding(.trailing, search.isEmpty ? 14 : 0)
-            .frame(minHeight: 44)
-            .background(ChatAppearance.surface, in: .rect(cornerRadius: 12))
-            .padding(.horizontal, 20).padding(.bottom, 12)
+            .pickerStyle(.segmented)
+            .controlSize(.large)
+            .labelsHidden()
+            .onChange(of: scope) { reordering = false }
+            .padding(.horizontal, 24)
+            .padding(.bottom, 16)
+            #endif
             List {
                 if !favoriteModels.isEmpty {
                     Section {
@@ -70,53 +73,43 @@ struct ModelPicker: View {
                         }
                     }
                 }
-                Section {
-                    ForEach(catalogModels.filter { !Ollama.isModel($0.id) }) { model in modelRow(model) }
-                    if let error = store.openRouterCatalogError { Text(error).font(ChatAppearance.caption).foregroundStyle(.secondary) }
-                } header: {
-                    sectionHeading("OpenRouter")
-                }
-                if store.ollamaAvailable {
+                if (scope == .all || scope == .openRouter) &&
+                    (!openRouterModels.isEmpty || store.openRouterCatalogError != nil) {
                     Section {
-                        ForEach(catalogModels.filter { Ollama.isModel($0.id) }) { model in modelRow(model) }
-                        if store.models.filter({ Ollama.isModel($0.id) }).isEmpty && search.isEmpty {
-                            Text(store.ollamaCatalogError ?? "No installed models found. Install a model in Ollama, then refresh.")
-                                .font(ChatAppearance.caption).foregroundStyle(.secondary)
+                        ForEach(openRouterModels) { model in modelRow(model) }
+                        if let error = store.openRouterCatalogError { Text(error).font(ChatAppearance.caption).foregroundStyle(.secondary) }
+                    } header: { sectionHeading("OpenRouter") }
+                }
+                if store.ollamaAvailable && (scope == .all || scope == .ollama) &&
+                    (!ollamaModels.isEmpty || ollamaStatus != nil) {
+                    Section {
+                        ForEach(ollamaModels) { model in modelRow(model) }
+                        if let ollamaStatus {
+                            Text(ollamaStatus).font(ChatAppearance.caption).foregroundStyle(.secondary)
                         }
                     } header: { sectionHeading("Ollama · On this Mac") }
                 }
             }
             .listStyle(.plain).scrollContentBackground(.hidden)
+            .id(scope)
             .overlay {
                 if favoriteModels.isEmpty && catalogModels.isEmpty {
-                    ContentUnavailableView.search(text: search)
+                    if !search.isEmpty {
+                        ContentUnavailableView.search(text: search)
+                    } else if scope == .favorites {
+                        ContentUnavailableView("No Favorites", systemImage: "star",
+                                               description: Text("Star a model to find it here."))
+                    }
                 }
             }
-            if store.ollamaAvailable {
-                Text("OpenRouter and Ollama keep separate conversations. Choosing the other provider starts a new chat and carries an unsent draft from an empty chat.")
-                    .font(ChatAppearance.caption).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.vertical, 8)
-            }
-            Divider().overlay(.white.opacity(0.06))
-            DisclosureGroup(isExpanded: $showCustom) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        TextField("provider/model-name", text: $custom)
-                            .textFieldStyle(.plain).autocorrectionDisabled()
-                            .padding(.horizontal, 12).frame(minHeight: 44)
-                            .background(ChatAppearance.surface, in: .rect(cornerRadius: 10))
-                        ModelFavoriteButton(name: customID.isEmpty ? "custom model" : customID,
-                                            isFavorite: favorites.ids.contains(customID)) {
-                            toggleFavorite(customID)
-                        }.disabled(customID.isEmpty)
-                    }
-                    Button("Use model ID") { choose(customID) }
-                        .buttonStyle(.bordered).frame(minHeight: 44).disabled(customID.isEmpty)
-                }.padding(.bottom, 12)
-            } label: {
-                Text("Use an OpenRouter model ID").font(ChatAppearance.subheadline)
-                    .foregroundStyle(.secondary).frame(minHeight: 44)
-            }
-            .padding(.horizontal, 20).padding(.bottom, 8)
+            #if os(macOS)
+            .background(.white.opacity(0.035))
+            .clipShape(.rect(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.09)).allowsHitTesting(false))
+            .padding(.horizontal, 24)
+            #endif
+            ModelPickerFooter(hasOllama: store.ollamaAvailable, favorites: favorites,
+                              choose: choose, toggleFavorite: toggleFavorite)
         }
         .font(ChatAppearance.body)
         .background(ChatAppearance.canvas)
@@ -124,11 +117,16 @@ struct ModelPicker: View {
             Button("OK") { store.error = nil }
         } message: { Text(store.error ?? "") }
         .task { if store.models.isEmpty { await store.loadModels() } }
+        #if os(macOS)
+        .frame(width: 640, height: 620)
+        #else
         .frame(minWidth: 320, idealWidth: 560, minHeight: 500)
+        #endif
     }
     private func sectionHeading(_ title: String) -> some View {
         Text(title).font(ChatAppearance.caption.weight(.semibold))
             .foregroundStyle(ChatAppearance.muted).textCase(nil)
+            .accessibilityAddTraits(.isHeader)
     }
     private func modelRow(_ model: RouterModel, favorite: Bool = false) -> some View {
         let selected = model.id == store.chat(id)?.model
@@ -174,7 +172,11 @@ struct ModelPicker: View {
         .buttonStyle(.borderless)
         .listRowBackground(selected ? ChatAppearance.accent.opacity(0.07) : Color.clear)
         .listRowSeparator(.hidden)
+        #if os(macOS)
+        .listRowInsets(EdgeInsets(top: 4, leading: 14, bottom: 4, trailing: 8))
+        #else
         .listRowInsets(EdgeInsets(top: 3, leading: 20, bottom: 3, trailing: 12))
+        #endif
     }
     private func providerFavorites(_ id: String) -> [String] { ModelFavorites(encoded: Ollama.isModel(id) ? savedLocalFavorites : savedFavorites).ids }
     private func moveFavorite(_ id: String, by offset: Int) {
@@ -190,6 +192,127 @@ struct ModelPicker: View {
     private func choose(_ model: String) {
         store.chooseModel(model, for: id)
         dismiss()
+    }
+}
+
+private struct ModelPickerHeader: View {
+    @Binding var search: String
+    let refresh: () -> Void
+    let close: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("Models").font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button(action: refresh) {
+                    Image(systemName: "arrow.clockwise").frame(width: 44, height: 44).contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Refresh models")
+                .help("Refresh models")
+                #if os(macOS)
+                Button("Done", action: close)
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .keyboardShortcut(.cancelAction)
+                #else
+                Button(action: close) {
+                    Text("Done").frame(minWidth: 44, minHeight: 44).contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .font(ChatAppearance.headline)
+                .keyboardShortcut(.cancelAction)
+                #endif
+            }
+            #if os(macOS)
+            .padding(.top, 16).padding(.bottom, 12)
+            #else
+            .padding(.top, 12).padding(.bottom, 8)
+            #endif
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                TextField("Search models", text: $search)
+                    .textFieldStyle(.plain).autocorrectionDisabled()
+                    .frame(minHeight: 44)
+                    .accessibilityLabel("Search models")
+                if !search.isEmpty {
+                    Button { search = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(.rect)
+                    }.buttonStyle(.plain).accessibilityLabel("Clear model search")
+                }
+            }
+            .padding(.leading, 14).padding(.trailing, search.isEmpty ? 14 : 0)
+            .frame(minHeight: 44)
+            .background(ChatAppearance.surface, in: .rect(cornerRadius: 12))
+        }
+        #if os(macOS)
+        .padding(.horizontal, 24).padding(.bottom, 14)
+        #else
+        .padding(.horizontal, 20).padding(.bottom, 12)
+        #endif
+    }
+}
+
+private struct ModelPickerFooter: View {
+    let hasOllama: Bool
+    let favorites: ModelFavorites
+    let choose: (String) -> Void
+    let toggleFavorite: (String) -> Void
+    @State private var custom = ""
+    @State private var showCustom = false
+
+    private var customID: String { custom.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if hasOllama {
+                #if os(macOS)
+                Text("Switching providers starts a new chat. Drafts carry over from empty chats.")
+                    .font(ChatAppearance.caption).foregroundStyle(.secondary).padding(.vertical, 12)
+                #else
+                Text("OpenRouter and Ollama keep separate conversations. Choosing the other provider starts a new chat and carries an unsent draft from an empty chat.")
+                    .font(ChatAppearance.caption).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.vertical, 8)
+                #endif
+            }
+            Divider().overlay(.white.opacity(0.06))
+            DisclosureGroup(isExpanded: $showCustom) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        TextField("provider/model-name", text: $custom)
+                            .textFieldStyle(.plain).autocorrectionDisabled()
+                            .padding(.horizontal, 12).frame(minHeight: 44)
+                            .background(ChatAppearance.surface, in: .rect(cornerRadius: 10))
+                        ModelFavoriteButton(name: customID.isEmpty ? "custom model" : customID,
+                                            isFavorite: favorites.ids.contains(customID)) {
+                            toggleFavorite(customID)
+                        }.disabled(customID.isEmpty)
+                        #if os(macOS)
+                        useModelButton
+                        #endif
+                    }
+                    #if os(iOS)
+                    useModelButton
+                    #endif
+                }.padding(.bottom, 12)
+            } label: {
+                Text("Use an OpenRouter model ID").font(ChatAppearance.subheadline)
+                    .foregroundStyle(.secondary).frame(minHeight: 44)
+            }
+            #if os(iOS)
+            .padding(.horizontal, 20).padding(.bottom, 8)
+            #endif
+        }
+        #if os(macOS)
+        .padding(.horizontal, 24).padding(.bottom, 8)
+        #endif
+    }
+
+    private var useModelButton: some View {
+        Button("Use model ID") { choose(customID) }
+            .buttonStyle(.bordered).frame(minHeight: 44).disabled(customID.isEmpty)
     }
 }
 

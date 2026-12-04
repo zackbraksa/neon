@@ -4,9 +4,9 @@ import Security
 struct ConversationDisk {
     let directory: URL
     let recoverStreaming: Bool
-    init(directory: URL? = nil, recoverStreaming: Bool = true) throws {
+    init(directory: URL, recoverStreaming: Bool = true) throws {
         self.recoverStreaming = recoverStreaming
-        self.directory = try directory ?? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true).appendingPathComponent("OpenChat", isDirectory: true)
+        self.directory = directory
         try FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
     }
     func load() throws -> [Conversation] {
@@ -31,7 +31,7 @@ enum Keychain {
     private static func query(_ account: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "OpenChat.OpenRouter", kSecAttrAccount as String: account]
     }
-    static func read(account: String = "api-key") throws -> String {
+    static func read(account: String) throws -> String {
         var request = query(account)
         request[kSecReturnData as String] = true
         var result: CFTypeRef?
@@ -42,7 +42,7 @@ enum Keychain {
         }
         return key
     }
-    static func save(_ key: String, account: String = "api-key") throws {
+    static func save(_ key: String, account: String) throws {
         let query = query(account)
         if key.isEmpty {
             let status = SecItemDelete(query as CFDictionary)

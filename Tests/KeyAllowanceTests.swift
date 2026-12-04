@@ -60,12 +60,11 @@ private final class AllowanceProtocol: URLProtocol {
         await remote.refreshKeyAllowance()
         XCTAssertEqual(remote.keyAllowance, .loaded(KeyAllowance(configured: true, limit: nil, remaining: nil)))
     }
-    func testOldAllowanceResponseCannotReplaceNewKeyAllowance() async {
+    func testOlderAllowanceRefreshCannotReplaceNewerResult() async {
         let gate = AllowanceGate()
         AllowanceProtocol.respond = { _, finish in gate.hold { finish(200, Data("{\"configured\":true,\"limit\":20,\"remaining\":2}".utf8)) } }
         let original = Task { await remote.refreshKeyAllowance() }
         await eventually { gate.isHolding }
-        remote.invalidateKeyAllowance()
         AllowanceProtocol.respond = { _, finish in finish(200, Data("{\"configured\":true,\"limit\":100,\"remaining\":90}".utf8)) }
         await remote.refreshKeyAllowance()
         gate.release(); await original.value

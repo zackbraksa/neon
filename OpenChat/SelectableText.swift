@@ -7,6 +7,8 @@ import UIKit
 struct SelectableText: UIViewRepresentable {
     let text: AttributedString
     var heading = false
+    @ScaledMetric(relativeTo: .body) private var lineSpacing: CGFloat = 3.5
+
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
         view.isEditable = false
@@ -22,7 +24,10 @@ struct SelectableText: UIViewRepresentable {
     func updateUIView(_ view: UITextView, context: Context) {
         let attributed = NSMutableAttributedString(attributedString: NSAttributedString(text))
         let range = NSRange(location: 0, length: attributed.length)
-        let font = UIFont.preferredFont(forTextStyle: heading ? .headline : .body)
+        let font = UIFont.preferredFont(forTextStyle: heading ? .headline : .body, compatibleWith: view.traitCollection)
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.lineSpacing = lineSpacing
+        attributed.addAttribute(.paragraphStyle, value: paragraphStyle, range: range)
         // Fill missing base attributes without removing inline Markdown traits.
         attributed.enumerateAttribute(.font, in: range) { value, subrange, _ in
             if value == nil { attributed.addAttribute(.font, value: font, range: subrange) }

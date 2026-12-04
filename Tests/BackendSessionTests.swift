@@ -5,6 +5,7 @@ final class FakeBackendSessionStorage: BackendSessionStorage {
     let deviceID = UUID()
     var saved: BackendCredentials?
     var archived: [BackendCredentials] = []
+    var saveError: Error?
     var saves = 0
     var clears = 0
     private let suite = "Neon.BackendSessionTests.\(UUID().uuidString)"
@@ -13,7 +14,8 @@ final class FakeBackendSessionStorage: BackendSessionStorage {
     deinit { defaults.removePersistentDomain(forName: suite) }
     func connection() throws -> BackendCredentials? { saved }
     func saveConnection(_ credentials: BackendCredentials) throws {
-        if let saved, !NeonBackend.matches(saved) { archived.append(saved) }
+        if let saveError { throw saveError }
+        if let saved, saved.url != credentials.url || saved.serverID != credentials.serverID { archived.append(saved) }
         saved = credentials; saves += 1
     }
     func clearConnection() throws { saved = nil; clears += 1 }
@@ -75,23 +77,24 @@ private final class SessionURLProtocol: URLProtocol {
         SessionURLProtocol.respond = nil
         try? FileManager.default.removeItem(at: directory)
     }
-    private func credentials(address: String = NeonBackend.address, pin: UUID = UUID()) throws -> BackendCredentials {
-        var result = try BackendCredentials(address: address, token: String(repeating: "issued-session-", count: 4))
+    private func credentials(address: String = NeonBackend.address, pin: UUID = UUID(),
+                             token: String = String(repeating: "issued-session-", count: 4)) throws -> BackendCredentials {
+        var result = try BackendCredentials(address: address, token: token)
         result.serverID = pin
         return result
     }
     private func makeStore(_ storage: FakeBackendSessionStorage, ollama: DirectChatStore? = nil,
-                           create: ((String, UUID) async throws -> BackendCredentials)? = nil,
+                           create: ((URL, String, UUID) async throws -> BackendCredentials)? = nil,
                            restored: ((BackendCredentials) -> Void)? = nil) throws -> ChatStore {
-        let direct = DirectChatStore(storage: try ConversationDisk(directory: directory.appendingPathComponent("direct")), readKey: { "" }, router: OpenRouter(session: session))
         let session = session!
         let root = directory!
         let client = BackendSessionClient(session: session)
-        let store = ChatStore(direct: direct, sessions: storage, push: storage.pushCoordinator(), ollama: ollama, makeRemote: { credentials in
+        let store = ChatStore(sessions: storage, push: storage.pushCoordinator(), ollama: ollama, makeRemote: { credentials in
             restored?(credentials)
             let namespace = RemoteChatStore.namespace(credentials.url, serverID: credentials.serverID)
             return try RemoteChatStore(client: BackendClient(credentials, session: session), directory: root.appendingPathComponent(namespace))
-        }, createSession: create ?? { try await client.create(key: $0, deviceID: $1) })
+        }, createSession: create ?? { try await client.create(endpoint: $0, accessToken: $1, deviceID: $2) },
+           fetchOpenRouterModels: { try await OpenRouterCatalog(session: session).models() })
         stores.append(store)
         return store
     }
@@ -113,6 +116,17 @@ private final class SessionURLProtocol: URLProtocol {
     }
     func testHostedTestsUseInertAppEntry() { XCTAssertTrue(AppRuntime.isTestHost) }
 
+    func testForbiddenPairingSuggestsConnectingToThePrivateNetwork() async throws {
+        SessionURLProtocol.respond = { _ in (403, Data("Forbidden".utf8)) }
+        let storage = FakeBackendSessionStorage()
+        let store = try makeStore(storage)
+        let connected = await store.connect(to: "https://example.test", accessToken: String(repeating: "t", count: 32))
+        XCTAssertFalse(connected)
+        guard case .failed(let message) = store.bootstrap else { return XCTFail("Expected a connection error") }
+        XCTAssertTrue(message.contains("Tailscale"))
+        XCTAssertEqual(storage.saves, 0)
+    }
+
     func testFreshInstallHasNoDirectComposerOrConfiguredProviderKey() throws {
         let storage = FakeBackendSessionStorage()
         let store = try makeStore(storage)
@@ -124,78 +138,118 @@ private final class SessionURLProtocol: URLProtocol {
         XCTAssertTrue(store.conversations.isEmpty)
         XCTAssertEqual(storage.saves, 0)
     }
-    func testExplicitKeyCreatesPinnedSessionWithoutOldAuthAndRestoresAfterRelaunch() async throws {
+    func testCustomBaseURLPairsDeviceAndRestoresPinnedSessionAfterRelaunch() async throws {
         let storage = FakeBackendSessionStorage()
-        let issued = try credentials()
+        let address = "https://neon.example.test/neon"
+        let issued = try credentials(address: address)
         let data = try response(issued)
         let log = RequestLog()
         SessionURLProtocol.respond = { request in log.append(request); return (200, data) }
         let store = try makeStore(storage)
-        let connected = await store.saveProviderKey("synthetic-openrouter-key")
+        let connected = await store.connect(to: " \(address)///\n", accessToken: " synthetic-access-token\n")
         XCTAssertTrue(connected)
-        XCTAssertTrue(store.hasKey)
+        XCTAssertFalse(store.hasKey)
+        XCTAssertEqual(store.serverAddress, address)
         XCTAssertEqual(storage.saved, issued)
-        XCTAssertNotEqual(storage.saved?.token, "synthetic-openrouter-key")
+        XCTAssertNotEqual(storage.saved?.token, "synthetic-access-token")
         let request = try XCTUnwrap(log.requests.first)
-        XCTAssertEqual(request.url?.absoluteString, NeonBackend.address + "/v1/sessions")
-        XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertEqual(request.url?.absoluteString, address + "/v1/device-sessions")
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer synthetic-access-token")
         XCTAssertNil(request.value(forHTTPHeaderField: "X-OpenChat-Server-ID"))
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: String])
-        XCTAssertEqual(body, ["key": "synthetic-openrouter-key", "deviceId": storage.deviceID.pathID])
+        XCTAssertEqual(body, ["deviceId": storage.deviceID.pathID])
         store.newChat(); let id = try XCTUnwrap(store.selectedID)
         store.setDraft(id, text: "Keep my unfinished thought")
         store.background()
         let restored = try makeStore(storage)
         XCTAssertTrue(restored.isRemote)
         XCTAssertFalse(restored.needsBackendConnection)
+        XCTAssertEqual(restored.serverAddress, address)
         XCTAssertEqual(restored.chat(id)?.draft, "Keep my unfinished thought")
         XCTAssertEqual(log.requests.count, 1)
+
+        let capabilities = try JSONSerialization.data(withJSONObject: [
+            "serverId": XCTUnwrap(issued.serverID).pathID, "push": false, "backgroundJobs": true
+        ])
+        SessionURLProtocol.respond = { request in
+            switch request.url?.path {
+            case "/neon/v1/capabilities": return (200, capabilities)
+            case "/neon/v1/settings/openrouter-key":
+                log.append(request)
+                return (200, Data("{\"configured\":true}".utf8))
+            case "/neon/v1/threads": return (200, Data("[]".utf8))
+            default: throw URLError(.unsupportedURL)
+            }
+        }
+        restored.activate()
+        await eventually { restored.hasKey }
+        let configurationRequest = try XCTUnwrap(log.requests.last)
+        XCTAssertEqual(configurationRequest.httpMethod, "GET")
+        XCTAssertEqual(configurationRequest.value(forHTTPHeaderField: "Authorization"), "Bearer \(issued.token)")
     }
     func testUncertainSessionRetryKeepsStableDeviceID() async throws {
         let storage = FakeBackendSessionStorage()
         let log = RequestLog()
         SessionURLProtocol.respond = { request in log.append(request); throw URLError(.networkConnectionLost) }
         let store = try makeStore(storage)
-        let first = await store.saveProviderKey("synthetic-openrouter-key")
+        let first = await store.connect(to: NeonBackend.address, accessToken: "synthetic-access-token")
         XCTAssertFalse(first)
         XCTAssertNil(storage.saved)
         let data = try response(credentials())
         SessionURLProtocol.respond = { request in log.append(request); return (200, data) }
-        let second = await store.saveProviderKey("synthetic-openrouter-key")
+        let second = await store.connect(to: NeonBackend.address, accessToken: "synthetic-access-token")
         XCTAssertTrue(second)
         XCTAssertEqual(log.requests.count, 2)
-        let expected = ["key": "synthetic-openrouter-key", "deviceId": storage.deviceID.pathID]
+        let expected = ["deviceId": storage.deviceID.pathID]
         for request in log.requests {
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer synthetic-access-token")
             let body = try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.httpBody))
             XCTAssertEqual(body, expected)
         }
     }
-    func testRejectedKeyDoesNotPersistOrEchoProviderKey() async throws {
+    func testPastedOpenRouterKeyIsRejectedBeforeAnyRequest() async throws {
         let storage = FakeBackendSessionStorage()
-        let key = "synthetic-private-input"
-        let data = try JSONSerialization.data(withJSONObject: ["error": key])
+        let log = RequestLog()
+        SessionURLProtocol.respond = { request in log.append(request); throw URLError(.notConnectedToInternet) }
+        let store = try makeStore(storage)
+        let providerKey = "sk-or-v1-" + String(repeating: "a", count: 64)
+
+        let connected = await store.connect(to: "https://neon.example.test", accessToken: " \(providerKey)\n")
+
+        XCTAssertFalse(connected)
+        XCTAssertTrue(log.requests.isEmpty)
+        XCTAssertNil(storage.saved)
+        XCTAssertTrue(store.needsBackendConnection)
+        guard case .failed(let message) = store.bootstrap else { return XCTFail("Expected access token error") }
+        XCTAssertFalse(message.contains(providerKey))
+    }
+    func testRejectedAccessTokenDoesNotPersistOrEchoInput() async throws {
+        let storage = FakeBackendSessionStorage()
+        let accessToken = "synthetic-private-input"
+        let data = try JSONSerialization.data(withJSONObject: ["error": accessToken])
         SessionURLProtocol.respond = { _ in (401, data) }
         let store = try makeStore(storage)
-        let connected = await store.saveProviderKey(key)
+        let connected = await store.connect(to: NeonBackend.address, accessToken: accessToken)
         XCTAssertFalse(connected)
         XCTAssertNil(storage.saved)
-        guard case .failed(let message) = store.bootstrap else { return XCTFail("Expected key error") }
-        XCTAssertFalse(message.contains(key))
-        XCTAssertTrue(message.contains("rejected"))
+        guard case .failed(let message) = store.bootstrap else { return XCTFail("Expected access token error") }
+        XCTAssertFalse(message.contains(accessToken))
+        XCTAssertTrue(message.localizedCaseInsensitiveContains("access token"))
     }
-    func testRejectedFirstKeyFromOllamaIsVisibleInSettings() async throws {
+    func testRejectedFirstAccessTokenFromOllamaIsVisibleInSettings() async throws {
         let storage = FakeBackendSessionStorage()
         let disk = try ConversationDisk(directory: directory.appendingPathComponent("ollama"))
-        let ollama = DirectChatStore(storage: disk, readKey: { "" }, router: Ollama(), requiresKey: false, defaultModel: "")
+        let ollama = DirectChatStore(storage: disk)
         let store = try makeStore(storage, ollama: ollama)
         store.useOllama()
         SessionURLProtocol.respond = { _ in (401, Data("{}".utf8)) }
 
-        let saved = await store.saveProviderKey("synthetic-openrouter-key")
+        let saved = await store.connect(to: NeonBackend.address, accessToken: "synthetic-access-token")
 
         XCTAssertFalse(saved)
         XCTAssertTrue(store.isLocalConversation)
-        XCTAssertTrue(store.error?.contains("OpenRouter rejected this API key") == true)
+        XCTAssertTrue(store.error?.localizedCaseInsensitiveContains("access token") == true)
         XCTAssertNil(storage.saved)
     }
     func testLegacyNeonOwnerConnectionRestoresOriginalPin() throws {
@@ -210,89 +264,164 @@ private final class SessionURLProtocol: URLProtocol {
         XCTAssertEqual(restored?.serverID, legacy.serverID)
         XCTAssertEqual(restored?.token, legacy.token)
     }
-    func testCustomLegacyConnectionIsNotContactedOrSilentlyMerged() async throws {
+    func testSavedCustomConnectionRestoresWithoutNetworkOrEnrollment() throws {
         let storage = FakeBackendSessionStorage()
         let legacy = try credentials(address: "https://old.example.test")
         storage.saved = legacy
-        let store = try makeStore(storage)
-        XCTAssertTrue(store.needsBackendConnection)
-        XCTAssertFalse(store.isRemote)
-        XCTAssertEqual(storage.saved, legacy)
-        let issued = try credentials()
-        let data = try response(issued)
-        SessionURLProtocol.respond = { _ in (200, data) }
-        let connected = await store.saveProviderKey("synthetic-new-key")
-        XCTAssertTrue(connected)
-        XCTAssertEqual(storage.archived, [legacy])
-        XCTAssertTrue(store.conversations.isEmpty)
-    }
-    func testKeyRotationUsesPUTAnd409KeepsSessionHistoryAndDraft() async throws {
-        let storage = FakeBackendSessionStorage()
-        let issued = try credentials()
-        storage.saved = issued
-        let store = try makeStore(storage)
-        store.newChat(); let id = try XCTUnwrap(store.selectedID)
-        store.setDraft(id, text: "Keep this draft")
         let log = RequestLog()
-        SessionURLProtocol.respond = { request in log.append(request); return (409, Data("{\"error\":\"This key belongs to another workspace\"}".utf8)) }
-        let changed = await store.saveProviderKey("synthetic-conflicting-key")
-        XCTAssertFalse(changed)
-        XCTAssertEqual(storage.saved, issued)
-        XCTAssertEqual(store.selectedID, id)
-        XCTAssertEqual(store.chat(id)?.draft, "Keep this draft")
-        XCTAssertEqual(log.requests.first?.httpMethod, "PUT")
-        XCTAssertEqual(log.requests.first?.url?.path, "/v1/settings/openrouter-key")
-        XCTAssertEqual(log.requests.first?.value(forHTTPHeaderField: "X-OpenChat-Server-ID"), issued.serverID?.pathID)
-        let rejectedKey = "synthetic-invalid-provider-key"
-        let rejectedBody = try JSONEncoder().encode(["error": rejectedKey])
-        SessionURLProtocol.respond = { request in log.append(request); return (422, rejectedBody) }
-        let rejected = await store.saveProviderKey(rejectedKey)
-        XCTAssertFalse(rejected)
-        XCTAssertEqual(store.error, "OpenRouter rejected this API key. Check it and try again.")
+        SessionURLProtocol.respond = { request in log.append(request); throw URLError(.notConnectedToInternet) }
+        var restored: BackendCredentials?
+        let store = try makeStore(storage, restored: { restored = $0 })
         XCTAssertFalse(store.needsBackendConnection)
-        XCTAssertFalse(store.authenticationRequired)
-        XCTAssertEqual(store.chat(id)?.draft, "Keep this draft")
-        XCTAssertEqual(storage.saved, issued)
-        SessionURLProtocol.respond = { request in log.append(request); return (200, Data("{\"configured\":true}".utf8)) }
-        let updated = await store.saveProviderKey("synthetic-replacement-key")
-        XCTAssertTrue(updated)
-        XCTAssertEqual(storage.saved, issued)
-        XCTAssertEqual(store.chat(id)?.draft, "Keep this draft")
-        XCTAssertEqual(storage.saves, 0)
-    }
-    func testKeySaveRequiresConfiguredAcknowledgement() async throws {
-        let storage = FakeBackendSessionStorage()
-        storage.saved = try credentials()
-        let store = try makeStore(storage)
-        SessionURLProtocol.respond = { _ in (200, Data("{\"configured\":false}".utf8)) }
-
-        let saved = await store.saveProviderKey("synthetic-openrouter-key")
-
-        XCTAssertFalse(saved)
-        XCTAssertFalse(store.hasKey)
-        XCTAssertEqual(store.error, "Neon couldn’t confirm that your API key was saved. Try again.")
-    }
-    func testDeletingProviderKeyKeepsAuthenticatedHistory() async throws {
-        let storage = FakeBackendSessionStorage()
-        storage.saved = try credentials()
-        let store = try makeStore(storage)
-        store.newChat(); let id = try XCTUnwrap(store.selectedID)
-        SessionURLProtocol.respond = { _ in (200, Data("{\"configured\":false}".utf8)) }
-        let removed = await store.saveProviderKey("")
-        XCTAssertTrue(removed)
         XCTAssertTrue(store.isRemote)
-        XCTAssertNotNil(store.chat(id))
-        XCTAssertNotNil(storage.saved)
-        XCTAssertEqual(storage.clears, 0)
+        XCTAssertEqual(store.serverAddress, legacy.url.absoluteString)
+        XCTAssertEqual(restored, legacy)
+        XCTAssertEqual(storage.saved, legacy)
+        XCTAssertEqual(storage.saves, 0)
+        XCTAssertTrue(log.requests.isEmpty)
+    }
+    func testInvalidServerAddressesNeverEnroll() async throws {
+        let storage = FakeBackendSessionStorage()
+        let log = RequestLog()
+        SessionURLProtocol.respond = { request in log.append(request); throw URLError(.notConnectedToInternet) }
+        let store = try makeStore(storage)
+        for address in ["neon.example.test", "http://neon.example.test", "https://user@neon.example.test",
+                        "https://neon.example.test?mode=test", "https://neon.example.test#fragment"] {
+            let connected = await store.connect(to: address, accessToken: "synthetic-access-token")
+            XCTAssertFalse(connected, address)
+        }
+        XCTAssertTrue(log.requests.isEmpty)
+        XCTAssertNil(storage.saved)
+        XCTAssertFalse(store.isRemote)
+    }
+    func testFailedServerSwitchPreservesConnectionSelectionAndOutbox() async throws {
+        let storage = FakeBackendSessionStorage()
+        let original = try credentials(address: "https://old.example.test")
+        storage.saved = original
+        let store = try makeStore(storage)
+        store.newChat()
+        let id = try XCTUnwrap(store.selectedID)
+        store.setDraft(id, text: "Queued here")
+        store.send(id)
+        store.setDraft(id, text: "Still typing here")
+        let namespace = RemoteChatStore.namespace(original.url, serverID: original.serverID)
+        let outbox = directory.appendingPathComponent(namespace).appendingPathComponent("outbox.data")
+        let queued = try Data(contentsOf: outbox)
+        let log = RequestLog()
+        SessionURLProtocol.respond = { request in log.append(request); return (401, Data("{}".utf8)) }
+
+        let connected = await store.connect(to: "https://new.example.test", accessToken: "synthetic-access-token")
+
+        XCTAssertFalse(connected)
+        XCTAssertTrue(store.isRemote)
+        XCTAssertFalse(store.needsBackendConnection)
+        XCTAssertEqual(store.serverAddress, original.url.absoluteString)
+        XCTAssertEqual(store.selectedID, id)
+        XCTAssertEqual(store.chat(id)?.draft, "Still typing here")
+        XCTAssertEqual(try Data(contentsOf: outbox), queued)
+        XCTAssertEqual(storage.saved, original)
+        XCTAssertEqual(storage.saves, 0)
+        XCTAssertTrue(storage.archived.isEmpty)
+        XCTAssertEqual(log.requests.map { $0.url?.absoluteString }, ["https://new.example.test/v1/device-sessions"])
+        XCTAssertEqual(log.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer synthetic-access-token")
+    }
+    func testServerSwitchWithKeychainFailureKeepsCurrentConnection() async throws {
+        let storage = FakeBackendSessionStorage()
+        let original = try credentials(address: "https://old.example.test")
+        storage.saved = original
+        storage.saveError = CocoaError(.fileWriteNoPermission)
+        let store = try makeStore(storage)
+        let replacement = try credentials(address: "https://new.example.test")
+        let data = try response(replacement)
+        SessionURLProtocol.respond = { _ in (200, data) }
+
+        let connected = await store.connect(to: replacement.url.absoluteString, accessToken: "synthetic-access-token")
+
+        XCTAssertFalse(connected)
+        XCTAssertEqual(store.serverAddress, original.url.absoluteString)
+        XCTAssertEqual(storage.saved, original)
+        XCTAssertTrue(store.isRemote)
+        XCTAssertFalse(store.needsBackendConnection)
+        XCTAssertTrue(store.error?.contains("Keychain") == true)
+    }
+    func testDifferentServerPersistsAcrossRelaunchAndSwitchingBackReopensOriginalCache() async throws {
+        let storage = FakeBackendSessionStorage()
+        let original = try credentials(address: "https://old.example.test/neon")
+        let replacement = try credentials(address: "https://new.example.test/neon", pin: try XCTUnwrap(original.serverID),
+                                          token: String(repeating: "replacement-session-", count: 4))
+        storage.saved = original
+        let store = try makeStore(storage)
+        store.newChat()
+        let oldID = try XCTUnwrap(store.selectedID)
+        store.setDraft(oldID, text: "Queued on the old server")
+        store.send(oldID)
+        store.setDraft(oldID, text: "Old server draft")
+        store.background()
+        let oldResponse = try response(original), newResponse = try response(replacement)
+        let log = RequestLog()
+        SessionURLProtocol.respond = { request in
+            log.append(request)
+            if request.httpMethod == "DELETE" { return (204, Data()) }
+            guard request.httpMethod == "POST", request.url?.path == "/neon/v1/device-sessions" else {
+                throw URLError(.unsupportedURL)
+            }
+            return (200, request.url?.host == replacement.url.host ? newResponse : oldResponse)
+        }
+        let accessToken = "synthetic-token-for-both-servers"
+        let withoutToken = await store.connect(to: replacement.url.absoluteString, accessToken: " ")
+        XCTAssertFalse(withoutToken)
+        XCTAssertTrue(log.requests.isEmpty)
+        let connected = await store.connect(to: replacement.url.absoluteString, accessToken: accessToken)
+        XCTAssertTrue(connected)
+        XCTAssertEqual(storage.saved, replacement)
+        XCTAssertEqual(storage.archived, [original])
+        XCTAssertNil(store.chat(oldID))
+        store.newChat()
+        let newID = try XCTUnwrap(store.selectedID)
+        store.setDraft(newID, text: "New server draft")
+        store.background()
+
+        let restored = try makeStore(storage)
+        XCTAssertEqual(restored.serverAddress, replacement.url.absoluteString)
+        XCTAssertEqual(restored.chat(newID)?.draft, "New server draft")
+        XCTAssertNil(restored.chat(oldID))
+        let switchedBack = await restored.connect(to: original.url.absoluteString, accessToken: accessToken)
+        XCTAssertTrue(switchedBack)
+        XCTAssertEqual(storage.saved, original)
+        XCTAssertEqual(storage.archived, [original, replacement])
+        XCTAssertEqual(restored.chat(oldID)?.draft, "Old server draft")
+        XCTAssertTrue(restored.chat(oldID)?.messages.contains {
+            $0.content == "Queued on the old server" && $0.status == .sending
+        } == true)
+        XCTAssertNil(restored.chat(newID))
+
+        let enrollments = log.requests.filter { $0.httpMethod == "POST" }
+        XCTAssertEqual(enrollments.map { $0.url?.host }, [replacement.url.host, original.url.host])
+        for request in enrollments {
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer \(accessToken)")
+            XCTAssertNil(request.value(forHTTPHeaderField: "X-OpenChat-Server-ID"))
+            let body = try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.httpBody))
+            XCTAssertEqual(body, ["deviceId": storage.deviceID.pathID])
+        }
+    }
+    func testEnrollmentCannotAdoptCredentialsForAnotherAddress() async throws {
+        let storage = FakeBackendSessionStorage()
+        let issued = try credentials(address: "https://other.example.test")
+        let store = try makeStore(storage, create: { _, _, _ in issued })
+        let connected = await store.connect(to: "https://requested.example.test", accessToken: "synthetic-access-token")
+        XCTAssertFalse(connected)
+        XCTAssertFalse(store.isRemote)
+        XCTAssertNil(storage.saved)
     }
     func testLateBootstrapCannotAdoptAfterBackgroundCancellation() async throws {
         let storage = FakeBackendSessionStorage()
         var pending: CheckedContinuation<BackendCredentials, Error>?
-        let store = try makeStore(storage, create: { _, _ in try await withCheckedThrowingContinuation { pending = $0 } })
-        let task = Task { await store.saveProviderKey("synthetic-key") }
+        let address = "https://neon.example.test"
+        let store = try makeStore(storage, create: { _, _, _ in try await withCheckedThrowingContinuation { pending = $0 } })
+        let task = Task { await store.connect(to: address, accessToken: "synthetic-access-token") }
         await eventually { pending != nil }
         store.background()
-        pending?.resume(returning: try credentials())
+        pending?.resume(returning: try credentials(address: address))
         let connected = await task.value
         XCTAssertFalse(connected)
         XCTAssertNil(storage.saved)
@@ -314,27 +443,58 @@ private final class SessionURLProtocol: URLProtocol {
         XCTAssertTrue(remote.connectionStatus.contains("Reconnect"))
         remote.suspend()
     }
-    func testReauthenticationCannotReplaceCurrentWorkspaceWithAnotherKey() async throws {
+    func testReauthenticationPreservesCurrentWorkspaceAndRejectsAnotherWorkspace() async throws {
         let storage = FakeBackendSessionStorage()
-        let previous = try credentials()
+        let address = "https://neon.example.test"
+        let previous = try credentials(address: address)
         storage.saved = previous
         let store = try makeStore(storage)
         store.newChat(); let id = try XCTUnwrap(store.selectedID)
         store.setDraft(id, text: "Keep my existing workspace draft")
-        SessionURLProtocol.respond = { _ in (401, Data("{\"error\":\"Unauthorized\"}".utf8)) }
-        let expired = await store.saveProviderKey("synthetic-key")
-        XCTAssertFalse(expired)
-        XCTAssertTrue(store.authenticationRequired)
-        let other = try credentials()
-        let data = try response(other)
-        SessionURLProtocol.respond = { _ in (200, data) }
-        let switched = await store.saveProviderKey("synthetic-other-workspace-key")
+
+        let log = RequestLog()
+        SessionURLProtocol.respond = { request in
+            guard request.httpMethod == "GET", request.url?.path == "/v1/capabilities" else {
+                throw URLError(.unsupportedURL)
+            }
+            log.append(request)
+            return (401, Data("{}".utf8))
+        }
+        store.activate()
+        await eventually { store.authenticationRequired }
+        store.background()
+        XCTAssertEqual(log.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer \(previous.token)")
+        XCTAssertTrue(store.needsBackendConnection)
+
+        let other = try credentials(address: address)
+        let renewed = try credentials(address: address, pin: XCTUnwrap(previous.serverID),
+                                      token: String(repeating: "renewed-session-", count: 4))
+        let otherResponse = try response(other), renewedResponse = try response(renewed)
+        SessionURLProtocol.respond = { request in
+            guard request.httpMethod == "POST", request.url?.path == "/v1/device-sessions" else {
+                throw URLError(.unsupportedURL)
+            }
+            switch request.value(forHTTPHeaderField: "Authorization") {
+            case "Bearer synthetic-other-workspace-token": return (200, otherResponse)
+            case "Bearer synthetic-current-workspace-token": return (200, renewedResponse)
+            default: return (401, Data("{}".utf8))
+            }
+        }
+        let switched = await store.connect(to: previous.url.absoluteString, accessToken: "synthetic-other-workspace-token")
         XCTAssertFalse(switched)
         XCTAssertEqual(storage.saved, previous)
         XCTAssertEqual(store.chat(id)?.draft, "Keep my existing workspace draft")
         XCTAssertTrue(store.needsBackendConnection)
         guard case .failed(let message) = store.bootstrap else { return XCTFail("Expected workspace mismatch") }
         XCTAssertTrue(message.contains("different workspace"))
+
+        let reconnected = await store.connect(to: previous.url.absoluteString, accessToken: "synthetic-current-workspace-token")
+        XCTAssertTrue(reconnected)
+        XCTAssertEqual(storage.saved, renewed)
+        XCTAssertTrue(storage.archived.isEmpty)
+        XCTAssertEqual(store.chat(id)?.draft, "Keep my existing workspace draft")
+        XCTAssertFalse(store.authenticationRequired)
+        XCTAssertFalse(store.needsBackendConnection)
     }
     func testSessionDeviceIDPersistsAndIsIndependentOfPushRotation() throws {
         let suite = "Neon.SessionIdentityTests.\(UUID().uuidString)"

@@ -34,13 +34,19 @@ const validateThreadMetadata = async (request: FastifyRequest) => {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new APIError(400, 'Conversation metadata must be an object');
   if ('title' in body && typeof body.title !== 'string') throw new APIError(400, 'Conversation title must be text');
   if ('pinned' in body && typeof body.pinned !== 'boolean') throw new APIError(400, 'Conversation pin must be a boolean');
+  if ('expectedTitle' in body) {
+    if (typeof body.expectedTitle !== 'string' || !body.expectedTitle.length || body.expectedTitle.length > 200)
+      throw new APIError(400, 'Expected conversation title must contain 1 to 200 UTF-16 code units');
+    if (!('title' in body)) throw new APIError(400, 'A new title is required with an expected title');
+  }
 };
-export async function buildServer(config: { store: Store; token: string; trustedProxyIps?: string[]; provider?: Generate; validateKey?: ValidateKey; keyAllowance?: ReadKeyAllowance; push?: PushSender; startWorker?: boolean; logger?: boolean }) {
+export async function buildServer(config: { store: Store; token: string; managedOpenRouterKey?: string; trustedProxyIps?: string[]; provider?: Generate; validateKey?: ValidateKey; keyAllowance?: ReadKeyAllowance; push?: PushSender; startWorker?: boolean; logger?: boolean }) {
   if (config.token.length < 32) throw new Error('API token must be at least 32 characters');
   const app = Fastify({ logger: config.logger ?? false, bodyLimit: 150_000,
     logController: new LogController({ disableRequestLogging: true }), requestTimeout: 30_000,
     ajv: { customOptions: { removeAdditional: false } } });
   const expected = createHash('sha256').update(config.token).digest();
+  const store = config.store;
   app.decorateRequest('workspaceId', '');
   const normalizeIP = (ip: string) => ip.toLowerCase().startsWith('::ffff:') && isIP(ip.slice(7)) === 4 ? ip.slice(7) : ip.toLowerCase();
   if (config.trustedProxyIps?.some(ip => !isIP(ip))) throw new Error('Trusted proxy addresses must be literal IP addresses');
@@ -51,16 +57,25 @@ export async function buildServer(config: { store: Store; token: string; trusted
     return proxies.has(remote) && typeof forwarded === 'string' && isIP(forwarded) ? normalizeIP(forwarded) : remote;
   } });
   app.addHook('onRequest', async (request, reply) => {
-    if (request.url === '/health' || (request.method === 'POST' && request.routeOptions.url === '/v1/sessions')) return;
+    if (request.url === '/health') return;
+    const route = request.routeOptions.url;
+    if (request.method === 'POST' && route === '/v1/sessions') {
+      if (store.managedWorkspaceId) throw new APIError(409, 'This server uses device pairing');
+      return;
+    }
+    const pairing = request.method === 'POST' && route === '/v1/device-sessions';
     const header = request.headers.authorization;
     const supplied = header?.startsWith('Bearer ') ? header.slice(7) : '';
-    request.workspaceId = timingSafeEqual(expected, createHash('sha256').update(supplied).digest())
-      ? config.store.serverID : config.store.authenticateSession(supplied) ?? '';
+    const isOwner = timingSafeEqual(expected, createHash('sha256').update(supplied).digest());
+    if (isOwner) request.workspaceId = (pairing ? store.managedWorkspaceId : undefined) ?? store.serverID;
+    else if (!pairing) request.workspaceId = store.authenticateSession(supplied) ?? '';
     if (!request.workspaceId)
       return reply.code(401).header('WWW-Authenticate', 'Bearer').send({ error: 'Unauthorized' });
     const expectedServer = request.headers['x-openchat-server-id'];
     if (expectedServer !== undefined && (typeof expectedServer !== 'string' || expectedServer.toLowerCase() !== request.workspaceId))
       return reply.code(409).send({ error: 'Server identity changed; reconnect before sending commands' });
+    if (request.method === 'PUT' && route === '/v1/settings/openrouter-key' && store.managedWorkspaceId)
+      throw new APIError(409, 'This server manages its OpenRouter key');
   });
   app.addHook('preValidation', async request => {
     // Foundation encodes UUIDs in uppercase; SQLite IDs use canonical lowercase.
@@ -76,12 +91,21 @@ export async function buildServer(config: { store: Store; token: string; trusted
     const status = error instanceof APIError ? error.statusCode : (error as { statusCode?: number }).statusCode ?? 500;
     reply.code(status).send({ error: error instanceof APIError ? error.message : status >= 500 ? 'Internal server error' : (error as Error).message });
   });
-  const store = config.store;
   const worker = new Worker(store, config.provider);
   const notifications = new Notifications(store, config.push);
   let started = false;
   app.addHook('onReady', async () => {
-    if (config.startWorker !== false) { worker.start(); started = true; notifications.start(); }
+    const prepare = () => store.prepareManagedOpenRouterKey(config.managedOpenRouterKey);
+    if (config.startWorker !== false) {
+      worker.start(prepare);
+      started = true;
+      notifications.start();
+    } else if (config.managedOpenRouterKey) {
+      const release = store.acquireRuntimeLock();
+      try { prepare(); } finally { release(); }
+    } else {
+      prepare();
+    }
   });
   app.addHook('onClose', async () => { if (started) { await worker.close(); await notifications.close(); } });
   let validations = 0;
@@ -105,8 +129,15 @@ export async function buildServer(config: { store: Store; token: string; trusted
     await checkKey(key);
     return store.createSession(key, request.body.deviceId);
   });
+  app.post<{ Body: { deviceId: string } }>('/v1/device-sessions', {
+    bodyLimit: 512, config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+    preValidation: async request => {
+      if (typeof request.body?.deviceId !== 'string') throw new APIError(400, 'Device ID must be a UUID');
+    },
+    schema: { body: object({ deviceId: uuid }) },
+  }, async request => store.pairDevice(request.workspaceId, request.body.deviceId));
   app.get('/health', async () => ({ ok: true }));
-  app.get('/v1/capabilities', async request => ({ serverId: request.workspaceId, backgroundJobs: true, queue: true, stopAndSteer: true, nativeSteering: false, push: Boolean(config.push), multiUser: true, conversationMetadata: true, archiveBrowsing: true, conversationDeletion: true, reasoningEffort: true, imageInputs: true }));
+  app.get('/v1/capabilities', async request => ({ serverId: request.workspaceId, backgroundJobs: true, queue: true, stopAndSteer: true, nativeSteering: false, push: Boolean(config.push), multiUser: true, conversationMetadata: true, conditionalConversationTitles: true, archiveBrowsing: true, conversationDeletion: true, reasoningEffort: true, imageInputs: true }));
   app.get('/v1/settings/openrouter-key', async request => ({ configured: store.hasKey(request.workspaceId) }));
   app.get('/v1/settings/openrouter-allowance', {
     config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
@@ -130,11 +161,12 @@ export async function buildServer(config: { store: Store; token: string; trusted
     preValidation: validateThreadMetadata,
     schema: { body: object({ id: uuid, title: { type: 'string', minLength: 1 }, pinned: { type: 'boolean' } }, ['id', 'title']) },
   }, async request => store.createThread(request.workspaceId, request.body.id, threadTitle(request.body.title), request.body.pinned));
-  app.patch<{ Params: { id: string }; Body: { title?: string; pinned?: boolean } }>('/v1/threads/:id', {
+  app.patch<{ Params: { id: string }; Body: { title?: string; expectedTitle?: string; pinned?: boolean } }>('/v1/threads/:id', {
     preValidation: validateThreadMetadata,
-    schema: { params: params('id'), body: { ...object({ title: { type: 'string', minLength: 1 }, pinned: { type: 'boolean' } }, []), minProperties: 1 } },
+    schema: { params: params('id'), body: { ...object({ title: { type: 'string', minLength: 1 }, expectedTitle: { type: 'string', minLength: 1, maxLength: 200 }, pinned: { type: 'boolean' } }, []), minProperties: 1 } },
   }, async request => store.updateThread(request.workspaceId, request.params.id, {
     ...(request.body.title === undefined ? {} : { title: threadTitle(request.body.title) }),
+    expectedTitle: request.body.expectedTitle,
     ...(request.body.pinned === undefined ? {} : { pinned: request.body.pinned }),
   }));
   const includeArchivedQuery = booleanQuery('includeArchived');

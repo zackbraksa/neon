@@ -4,7 +4,6 @@ struct WelcomeChatView: View {
     let name: String
     let choosePrompt: (String) -> Void
     @State private var suggestions: [Suggestion]
-
     init(name: String, choosePrompt: @escaping (String) -> Void) {
         self.name = name
         self.choosePrompt = choosePrompt
@@ -22,6 +21,14 @@ struct WelcomeChatView: View {
                     Spacer(minLength: 36)
                     VStack(spacing: 22) {
                         WelcomeBrandMark()
+                            .background {
+                                GeometryReader { mark in
+                                    let frame = mark.frame(in: .named(NewChatIris.coordinateSpace))
+                                    Color.clear.preference(
+                                        key: NewChatMarkCenter.self, value: CGPoint(x: frame.midX, y: frame.midY)
+                                    )
+                                }
+                            }
                         Text(greeting).font(ChatAppearance.greeting.weight(.regular)).multilineTextAlignment(.center)
                             .foregroundStyle(Color(white: 0.88)).fixedSize(horizontal: false, vertical: true)
                     }.padding(.horizontal, 24).accessibilityElement(children: .combine)
@@ -82,4 +89,54 @@ struct WelcomeChatView: View {
         ]
     ]
 
+}
+
+struct NewChatIris: ViewModifier, Animatable {
+    static let coordinateSpace = "new-chat-iris"
+    static let insertion = AnyTransition.asymmetric(
+        insertion: .modifier(active: Self(progress: 0), identity: Self(progress: 1)),
+        removal: .identity
+    )
+
+    var progress: CGFloat
+    @State private var markCenter: CGPoint?
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .coordinateSpace(name: Self.coordinateSpace)
+            .onPreferenceChange(NewChatMarkCenter.self) { markCenter = $0 }
+            .mask {
+                GeometryReader { geometry in
+                    if progress >= 1 {
+                        Color.white
+                    } else {
+                        let size = geometry.size
+                        let center = markCenter ?? CGPoint(x: size.width / 2, y: size.height * 0.35)
+                        let farthestCorner = hypot(max(center.x, size.width - center.x),
+                                                   max(center.y, size.height - center.y))
+                        let radius = 48 + (farthestCorner - 48) * progress
+                        RadialGradient(
+                            colors: [.white, .clear],
+                            center: UnitPoint(x: center.x / max(1, size.width), y: center.y / max(1, size.height)),
+                            startRadius: radius,
+                            endRadius: radius + 26
+                        )
+                    }
+                }
+                .ignoresSafeArea(.container, edges: .bottom)
+            }
+    }
+}
+
+private struct NewChatMarkCenter: PreferenceKey {
+    static let defaultValue: CGPoint? = nil
+
+    static func reduce(value: inout CGPoint?, nextValue: () -> CGPoint?) {
+        value = nextValue() ?? value
+    }
 }

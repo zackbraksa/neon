@@ -53,16 +53,6 @@ private final class ImageRequestURLProtocol: URLProtocol {
         XCTAssertEqual(roundtrip.draftImages, [image])
         XCTAssertEqual(roundtrip.messages.last?.images, [image])
         XCTAssertEqual(roundtrip.requestMessages.count, 2)
-        let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(roundtrip.requestMessages.first!)) as? [String: Any])
-        let parts = try XCTUnwrap(wire["content"] as? [[String: Any]])
-        XCTAssertEqual(parts.count, 1)
-        XCTAssertEqual((parts.first?["image_url"] as? [String: String])?["url"], image)
-        let mixed = WireMessage(role: "user", content: "Describe", images: [image])
-        let mixedJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(mixed)) as? [String: Any])
-        XCTAssertEqual((mixedJSON["content"] as? [[String: Any]])?.first?["text"] as? String, "Describe")
-        let plain = WireMessage(role: "user", content: "Text")
-        let plainJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(plain)) as? [String: Any])
-        XCTAssertEqual(plainJSON["content"] as? String, "Text")
     }
     func testDurableOutboxCapturesImagesBeforeClearingDraft() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -135,9 +125,8 @@ private final class ImageRequestURLProtocol: URLProtocol {
         let remote = try RemoteChatStore(client: BackendClient(credentials), directory: directory.appendingPathComponent("remote"))
         remote.supportsImageInputs = true
         remote.newChat(); let original = try XCTUnwrap(remote.selectedID)
-        let direct = DirectChatStore(storage: try ConversationDisk(directory: directory.appendingPathComponent("direct")), readKey: { "" })
         let sessions = FakeBackendSessionStorage()
-        let facade = ChatStore(direct: direct, remote: remote, sessions: sessions, push: sessions.pushCoordinator())
+        let facade = ChatStore(remote: remote, sessions: sessions, push: sessions.pushCoordinator())
         let data = try png()
         let started = expectation(description: "Provider started")
         let provider = NSItemProvider()

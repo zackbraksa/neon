@@ -13,19 +13,23 @@ struct ContentView: View {
     @State private var drawer = false
     @State private var sidebar = true
     @State private var showArchived = false
-    @State private var keySaved = false
+    @State private var iris: (source: UUID, destination: UUID)?
+    #if os(iOS)
+    @State private var keyboardIsVisible = false
+    @State private var newChatAfterKeyboard: UUID?
+    #endif
     var body: some View {
         GeometryReader { geometry in
             let wide = geometry.size.width >= 900
             let drawerWidth = min(390, geometry.size.width - 36)
             ZStack(alignment: .leading) {
                 if !wide && !store.needsBackendConnection {
-                    conversationDrawer(showsCloseButton: true, close: { drawer = false })
+                    conversationDrawer(showsCloseButton: true, close: { setDrawer(false) })
                         .frame(width: drawerWidth)
                         .accessibilityHidden(!drawer)
                         .allowsHitTesting(drawer)
                         .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { value in
-                            if DrawerSwipe.closes(value.translation) { drawer = false }
+                            if DrawerSwipe.closes(value.translation) { setDrawer(false) }
                         })
                 }
                 HStack(spacing: 0) {
@@ -33,21 +37,27 @@ struct ContentView: View {
                         conversationDrawer(showsCloseButton: false, close: { sidebar = false }).frame(width: 290)
                         Rectangle().fill(.white.opacity(0.06)).frame(width: 1)
                     }
-                    Group {
+                    ZStack {
                         if store.needsBackendConnection {
-                            BackendConnectionView(store: store) { keySaved = true }
+                            BackendConnectionView(store: store)
                         } else if let id = store.selectedID, store.chat(id) != nil {
-                            ChatView(store: store, id: id,
-                                     drawerPresented: drawer && !wide,
-                                     openDrawer: { if wide { sidebar.toggle() } else { drawer = true } },
-                                     openModels: { models = true },
-                                     newChat: newChat, restored: { showArchived = false })
-                                .id(id)
+                            ForEach(chatLayers(selected: id), id: \.self) { layer in
+                                ChatView(store: store, id: layer,
+                                         drawerPresented: drawer && !wide,
+                                         openDrawer: { if wide { sidebar.toggle() } else { setDrawer(true) } },
+                                         openModels: { models = true },
+                                         newChat: startNewChat, restored: { showArchived = false },
+                                         transitioningOut: layer != id)
+                                    .transition(iris?.destination == layer ? NewChatIris.insertion : .opacity)
+                                    .zIndex(layer == id ? 1 : 0)
+                                    .allowsHitTesting(layer == id && iris?.destination != id)
+                                    .accessibilityHidden(layer != id)
+                            }
                         } else {
                             VStack(spacing: 24) {
                                 WelcomeBrandMark()
                                 Text("A little space to think").font(.title2)
-                                Button("Start a conversation", action: newChat).buttonStyle(.borderedProminent).foregroundStyle(ChatAppearance.canvas)
+                                Button("Start a conversation", action: startNewChat).buttonStyle(.borderedProminent).foregroundStyle(ChatAppearance.canvas)
                             }.frame(maxWidth: .infinity, maxHeight: .infinity).background(ChatBackdrop())
                         }
                     }
@@ -59,29 +69,29 @@ struct ContentView: View {
                 .allowsHitTesting(wide || !drawer)
                 if !wide && !store.needsBackendConnection {
                     if drawer {
-                        Button { drawer = false } label: {
+                        Button { setDrawer(false) } label: {
                             Color.black.opacity(0.35)
                         }
                         .buttonStyle(.plain)
                         .frame(width: geometry.size.width - drawerWidth)
                         .frame(maxHeight: .infinity)
                         .offset(x: drawerWidth)
+                        .transition(.opacity)
                         .accessibilityLabel("Close conversation drawer")
                         .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { value in
-                            if DrawerSwipe.closes(value.translation) { drawer = false }
+                            if DrawerSwipe.closes(value.translation) { setDrawer(false) }
                         })
                     } else {
                         Color.clear
                             .frame(width: 24)
                             .contentShape(.rect)
                             .gesture(DragGesture(minimumDistance: 24).onEnded { value in
-                                if DrawerSwipe.opens(value.translation) { drawer = true }
+                                if DrawerSwipe.opens(value.translation) { setDrawer(true) }
                             })
                             .accessibilityHidden(true)
                     }
                 }
             }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: drawer)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: sidebar)
             .onChange(of: wide) { if wide { drawer = false } }
             .onChange(of: store.needsBackendConnection) { if store.needsBackendConnection { drawer = false } }
@@ -89,18 +99,36 @@ struct ContentView: View {
         .background(ChatAppearance.canvas)
         .preferredColorScheme(.dark)
         .tint(ChatAppearance.accent)
-        .task(id: store.isRemote) { if store.selectedID == nil { newChat() } }
+        #if os(iOS)
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            keyboardIsVisible = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+            keyboardIsVisible = false
+            let source = newChatAfterKeyboard
+            newChatAfterKeyboard = nil
+            if let source, source == store.selectedID {
+                startNewChat()
+            }
+        }
+        .onChange(of: store.selectedID) { newChatAfterKeyboard = nil }
+        #endif
+        .task(id: store.isRemote ? store.serverAddress : nil) { if store.selectedID == nil { newChat() } }
+        .task(id: iris?.destination) {
+            guard let destination = iris?.destination else { return }
+            do { try await Task.sleep(for: .milliseconds(550)) }
+            catch { return }
+            if iris?.destination == destination { iris = nil }
+        }
+        .onChange(of: store.selectedID) {
+            if store.selectedID != iris?.destination { iris = nil }
+        }
         .onChange(of: store.selectedID.flatMap { store.chat($0) }?.isArchived) {
             if store.selectedID.flatMap({ store.chat($0) })?.isArchived == true { models = false }
         }
         .sheet(isPresented: $settings) { SettingsView(store: store) }
         .sheet(isPresented: $models) {
             if let id = store.selectedID { ModelPicker(store: store, id: id) }
-        }
-        .alert("OpenRouter API key saved", isPresented: $keySaved) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("New OpenRouter chats start on Auto.")
         }
         .alert("Neon", isPresented: Binding(get: { store.error != nil && !settings && !models }, set: { if !$0 { store.error = nil } })) {
             Button("OK") { store.error = nil }
@@ -110,9 +138,38 @@ struct ContentView: View {
         showArchived = false
         store.newChat()
     }
+    private func setDrawer(_ isOpen: Bool) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+            drawer = isOpen
+        }
+    }
+    private func chatLayers(selected: UUID) -> [UUID] {
+        if let iris, iris.destination == selected, store.chat(iris.source) != nil {
+            return [iris.source, selected]
+        }
+        return [selected]
+    }
+    private func startNewChat() {
+        guard iris == nil else { return }
+        #if os(iOS)
+        if keyboardIsVisible, let id = store.selectedID {
+            newChatAfterKeyboard = id
+            return
+        }
+        #endif
+        let source = store.selectedID
+        let showsIris = !reduceMotion && source != nil
+        withAnimation(.easeInOut(duration: showsIris ? 0.46 : 0.20)) {
+            newChat()
+            drawer = false
+            if showsIris, let source, let destination = store.selectedID, source != destination {
+                iris = (source, destination)
+            }
+        }
+    }
     private func conversationDrawer(showsCloseButton: Bool, close: @escaping () -> Void) -> some View {
-        ConversationDrawer(store: store, showArchived: $showArchived, isPresented: !showsCloseButton || drawer, showsCloseButton: showsCloseButton, close: close, selected: { drawer = false },
-                           newChat: { newChat(); drawer = false },
+        ConversationDrawer(store: store, showArchived: $showArchived, isPresented: !showsCloseButton || drawer, showsCloseButton: showsCloseButton, close: close, selected: { setDrawer(false) },
+                           newChat: startNewChat,
                            openModels: { if store.selectedID == nil { newChat() }; models = true },
                            openSettings: { settings = true })
     }
@@ -126,6 +183,7 @@ struct ChatView: View {
     let openModels: () -> Void
     let newChat: () -> Void
     let restored: () -> Void
+    var transitioningOut = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var metadataBusy = false
     @State private var renameTitle = ""
@@ -144,26 +202,31 @@ struct ChatView: View {
     private var busy: Bool { store.active[id] != nil }
     private var hasText: Bool { !chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !(chat.draftImages ?? []).isEmpty }
     private var pending: [Message] { chat.messages.filter { $0.role == .user && [.sending, .queued, .failed].contains($0.status) } }
+    private func startNewChat() {
+        composerFocused = false
+        newChat()
+    }
     var body: some View {
         VStack(spacing: 0) {
             header
             if readOnly {
                 transcript
             } else if chat.messages.isEmpty {
-                WelcomeChatView(name: name) { prompt in store.setDraft(id, text: prompt); composerFocused = true }
+                WelcomeChatView(name: name) { prompt in
+                    store.setDraft(id, text: prompt)
+                    #if os(macOS)
+                    composerFocused = true
+                    #endif
+                }
                     .id(id)
             } else {
                 transcript
             }
-            #if os(iOS)
-            if !readOnly { composer }
-            #endif
         }
-        #if os(macOS)
         .safeAreaInset(edge: .bottom, spacing: 0) { if !readOnly { composer } }
-        #endif
         .background(ChatBackdrop(response: ResponseGlowInput(conversationID: id, activeJobID: store.active[id], messages: chat.messages)))
         .onChange(of: drawerPresented) { if drawerPresented { composerFocused = false } }
+        .onChange(of: transitioningOut) { if transitioningOut { composerFocused = false } }
         .onChange(of: readOnly) {
             if readOnly { composerFocused = false; editing = nil; queue = false; showingRename = false }
         }
@@ -204,7 +267,7 @@ struct ChatView: View {
         HStack(spacing: 10) {
             Button { composerFocused = false; openDrawer() } label: { Image(systemName: "line.3.horizontal") }
                 .buttonStyle(ChatRoundButtonStyle()).accessibilityLabel("Open conversations")
-                .keyboardShortcut("s", modifiers: [.command, .shift])
+                .keyboardShortcut(transitioningOut ? nil : KeyboardShortcut("s", modifiers: [.command, .shift]))
             if readOnly {
                 Text("Archived").font(ChatAppearance.body).foregroundStyle(ChatAppearance.muted).lineLimit(1)
             } else {
@@ -217,7 +280,7 @@ struct ChatView: View {
                         ForEach(favorites) { model in
                             Button { store.chooseModel(model.id, for: id) } label: {
                                 if model.id == chat.model {
-                                    Label(model.name, systemImage: "checkmark")
+                                    ChatAppearance.menuActionLabel(Text(model.name), systemImage: "checkmark")
                                 } else {
                                     Text(model.name)
                                 }
@@ -226,7 +289,9 @@ struct ChatView: View {
                     }
                 }
                 Divider()
-                Button("Browse all models…", systemImage: "magnifyingglass", action: openModels)
+                Button(action: openModels) {
+                    ChatAppearance.menuActionLabel(Text("Browse all models…"), systemImage: "magnifyingglass")
+                }
             } label: {
                 HStack(spacing: 6) {
                     Text(ChatAppearance.modelName(chat.model)).lineLimit(1)
@@ -248,14 +313,17 @@ struct ChatView: View {
                         Text(chat.reasoningEffort?.title ?? "Default").lineLimit(1)
                     }.font(ChatAppearance.caption).foregroundStyle(Color(white: 0.85)).frame(minHeight: 44)
                 }.chatMenuStyle()
+                    #if os(iOS)
+                    .tint(.white)
+                    #endif
                     .accessibilityLabel("Reasoning effort")
                     .accessibilityValue(chat.reasoningEffort?.title ?? "Default")
             }
             }
             Spacer(minLength: 4)
             HStack(spacing: 0) {
-                Button(action: newChat) { Image(systemName: "square.and.pencil").frame(width: 44, height: 44) }
-                    .accessibilityLabel("New chat").keyboardShortcut("n")
+                Button(action: startNewChat) { Image(systemName: "square.and.pencil").frame(width: 44, height: 44) }
+                    .accessibilityLabel("New chat").keyboardShortcut(transitioningOut ? nil : KeyboardShortcut("n"))
                 if readOnly {
                     Button(action: restore) {
                         Group {
@@ -267,19 +335,26 @@ struct ChatView: View {
                 }
                 Menu {
                     if !readOnly && store.supportsMetadata(id) {
-                        Button(chat.pinned == true ? "Unpin" : "Pin", systemImage: "pin") {
+                        Button {
                             updateMetadata(pinned: chat.pinned != true)
+                        } label: {
+                            ChatAppearance.menuActionLabel(Text(chat.pinned == true ? "Unpin" : "Pin"), systemImage: "pin")
                         }
-                        Button("Rename", systemImage: "pencil") {
+                        Button {
                             renameTitle = chat.title
                             showingRename = true
+                        } label: {
+                            ChatAppearance.menuActionLabel(Text("Rename"), systemImage: "pencil")
                         }
                     }
                     if !readOnly {
-                        Button("Archive", systemImage: "archivebox") { store.archive(id) }
+                        Button { store.archive(id) } label: {
+                            ChatAppearance.menuActionLabel(Text("Archive"), systemImage: "archivebox")
+                        }
                     }
-                    Button("Delete", systemImage: "trash", role: .destructive) { showingDelete = true }
-                        .disabled(!store.supportsDeletion(id))
+                    Button(role: .destructive) { showingDelete = true } label: {
+                        ChatAppearance.menuActionLabel(Text("Delete"), systemImage: "trash", destructive: true)
+                    }.disabled(!store.supportsDeletion(id))
                     if !store.supportsDeletion(id) { Text("A server update is required to delete conversations.") }
                 } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
                     .chatMenuStyle().accessibilityLabel("Conversation actions").disabled(metadataBusy)
@@ -302,7 +377,7 @@ struct ChatView: View {
         }
     }
     private var transcript: some View {
-        TranscriptScrollView(bottomRequest: bottomRequest) {
+        TranscriptScrollView(bottomRequest: bottomRequest, streaming: busy) {
             if readOnly && !canRestore {
                 Text("Restoring archived conversations isn’t available on this connection yet.")
                     .font(ChatAppearance.subheadline).foregroundStyle(ChatAppearance.muted)
@@ -349,9 +424,17 @@ struct ChatView: View {
             }
             HStack(alignment: .bottom, spacing: 8) {
                 Menu {
-                    Button("Choose model", systemImage: "cpu", action: openModels)
-                    Button("New chat", systemImage: "square.and.pencil", action: newChat)
-                    if busy { Button("Stop response", systemImage: "stop") { store.stop(id) } }
+                    Button(action: openModels) {
+                        ChatAppearance.menuActionLabel(Text("Choose model"), systemImage: "cpu")
+                    }
+                    Button(action: startNewChat) {
+                        ChatAppearance.menuActionLabel(Text("New chat"), systemImage: "square.and.pencil")
+                    }
+                    if busy {
+                        Button { store.stop(id) } label: {
+                            ChatAppearance.menuActionLabel(Text("Stop response"), systemImage: "stop")
+                        }
+                    }
                 } label: {
                     Image(systemName: "plus").font(.system(size: 23, weight: .light)).frame(width: 44, height: 44)
                 }
@@ -362,6 +445,7 @@ struct ChatView: View {
                 ComposerTextInput(text: Binding(get: { chat.draft }, set: { store.setDraft(id, text: $0) }),
                                   focused: Binding(get: { composerFocused }, set: { composerFocused = $0 }),
                                   hasContent: hasText, pasteImages: { store.pasteImages($0, to: id) }) {
+                    guard store.selectedID == id else { return }
                     store.send(id)
                     bottomRequest += 1
                 }
@@ -372,6 +456,7 @@ struct ChatView: View {
                     }
                 }
                 Button {
+                    guard store.selectedID == id else { return }
                     if busy && !hasText { store.stop(id) }
                     else { store.send(id); bottomRequest += 1 }
                 } label: {
@@ -380,7 +465,7 @@ struct ChatView: View {
                 .buttonStyle(ChatRoundButtonStyle(prominent: hasText))
                 .disabled(!hasText && !busy).opacity(hasText || busy ? 1 : 0.45)
                 .accessibilityLabel(busy && !hasText ? "Stop response" : (busy ? "Queue message" : "Send message"))
-                .keyboardShortcut(.return, modifiers: .command)
+                .keyboardShortcut(transitioningOut ? nil : KeyboardShortcut(.return))
             }
             .padding(9).padding(.leading, 5)
             .background(LinearGradient(colors: [Color(white: 0.115), Color(white: 0.09)], startPoint: .top, endPoint: .bottom), in: .rect(cornerRadius: 32))

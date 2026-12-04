@@ -80,10 +80,10 @@ struct ConversationDrawer: View {
                         Spacer()
                         Menu {
                             Button { showArchived = false } label: {
-                                if !showArchived { Label("Default", systemImage: "checkmark") } else { Text("Default") }
+                                if !showArchived { ChatAppearance.menuActionLabel(Text("Default"), systemImage: "checkmark") } else { Text("Default") }
                             }
                             Button { showArchived = true } label: {
-                                if showArchived { Label("Archived", systemImage: "checkmark") } else { Text("Archived") }
+                                if showArchived { ChatAppearance.menuActionLabel(Text("Archived"), systemImage: "checkmark") } else { Text("Archived") }
                             }
                         } label: { Image(systemName: showArchived ? "archivebox" : "line.3.horizontal.decrease").frame(width: 44, height: 44) }
                             .chatMenuStyle().foregroundStyle(ChatAppearance.muted).accessibilityLabel("Filter conversations")
@@ -195,23 +195,30 @@ struct ConversationDrawer: View {
         .accessibilityAddTraits(chat.id == store.selectedID ? .isSelected : [])
         .contextMenu {
             if chat.isArchived {
-                Button("Restore", systemImage: "arrow.uturn.backward") { restore(chat) }
-                    .disabled(metadataBusy || (chat.serverThread == true && !store.supportsRestore(chat.id)))
+                Button { restore(chat) } label: {
+                    ChatAppearance.menuActionLabel(Text("Restore"), systemImage: "arrow.uturn.backward")
+                }.disabled(metadataBusy || (chat.serverThread == true && !store.supportsRestore(chat.id)))
             } else {
                 if store.supportsMetadata(chat.id) {
-                    Button(chat.pinned == true ? "Unpin" : "Pin", systemImage: "pin") {
+                    Button {
                         updateMetadata(chat.id, pinned: chat.pinned != true)
+                    } label: {
+                        ChatAppearance.menuActionLabel(Text(chat.pinned == true ? "Unpin" : "Pin"), systemImage: "pin")
                     }.disabled(metadataBusy)
-                    Button("Rename", systemImage: "pencil") {
+                    Button {
                         renameTitle = chat.title
                         renameTarget = chat.id
+                    } label: {
+                        ChatAppearance.menuActionLabel(Text("Rename"), systemImage: "pencil")
                     }.disabled(metadataBusy)
                 }
-                Button("Archive", systemImage: "archivebox", role: .destructive) { store.archive(chat.id) }
-                    .disabled(metadataBusy)
+                Button { store.archive(chat.id) } label: {
+                    ChatAppearance.menuActionLabel(Text("Archive"), systemImage: "archivebox")
+                }.disabled(metadataBusy)
             }
-            Button("Delete", systemImage: "trash", role: .destructive) { deleteTarget = chat.id }
-                .disabled(metadataBusy || !store.supportsDeletion(chat.id))
+            Button(role: .destructive) { deleteTarget = chat.id } label: {
+                ChatAppearance.menuActionLabel(Text("Delete"), systemImage: "trash", destructive: true)
+            }.disabled(metadataBusy || !store.supportsDeletion(chat.id))
             if !store.supportsDeletion(chat.id) { Text("A server update is required to delete conversations.") }
         }
     }

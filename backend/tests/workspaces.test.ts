@@ -363,3 +363,151 @@ test('untrusted sockets and malformed proxy headers cannot evade the client rate
     assert.equal((await f.app.inject({ method: 'POST', url: '/v1/sessions', remoteAddress: '172.19.0.5', headers: { 'x-neon-client-ip': ['198.51.100.1', '198.51.100.2'] }, payload: { key: keyA, deviceId: randomUUID() } })).statusCode, 429);
   } finally { await f.cleanup(); }
 });
+
+test('owner device pairing uses the injected key and never stores it in SQLite', async () => {
+  const store = new Store(':memory:', randomBytes(32));
+  const generatedWith: string[] = [];
+  const allowanceKeys: string[] = [];
+  const app = await buildServer({
+    store, token: owner, managedOpenRouterKey: keyA,
+    validateKey: async () => { assert.fail('Pairing must not validate a provider key'); },
+    keyAllowance: async key => { allowanceKeys.push(key); return { limit: 10, remaining: 8 }; },
+    provider: async function* (key) { generatedWith.push(key); yield 'Answer'; },
+  });
+  try {
+    const deviceId = randomUUID().toUpperCase();
+    const ownerHeaders = { authorization: `Bearer ${owner}` };
+    const pair = await app.inject({ method: 'POST', url: '/v1/device-sessions', headers: ownerHeaders, payload: { deviceId } });
+    assert.equal(pair.statusCode, 200, pair.body);
+    assert.equal(pair.headers['cache-control'], 'no-store');
+    const { token, serverId } = pair.json<{ token: string; serverId: string }>();
+    assert.equal(serverId, store.serverID);
+    assert.deepEqual((await app.inject({ method: 'POST', url: '/v1/device-sessions', headers: ownerHeaders, payload: { deviceId: deviceId.toLowerCase() } })).json(), { token, serverId });
+    const headers = { authorization: `Bearer ${token}`, 'x-openchat-server-id': serverId };
+    assert.equal((await app.inject({ method: 'POST', url: '/v1/device-sessions', headers, payload: { deviceId } })).statusCode, 401);
+    assert.equal((await app.inject({ method: 'POST', url: '/v1/device-sessions', headers: { authorization: `Bearer ${keyA}` }, payload: { deviceId } })).statusCode, 401);
+    for (const payload of [{ deviceId, key: keyA }, { deviceId: [deviceId] }, { deviceId: 'malformed' }, {}]) {
+      assert.equal((await app.inject({ method: 'POST', url: '/v1/device-sessions', headers: ownerHeaders, payload })).statusCode, 400);
+    }
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM sessions').get()!.count, 1);
+    const workspace = store.db.prepare('SELECT keyCipher, keyFingerprint FROM workspaces WHERE id=?').get(serverId)!;
+    assert.equal(workspace.keyCipher, null);
+    assert.equal(workspace.keyFingerprint, null);
+    assert.deepEqual((await app.inject({ url: '/v1/settings/openrouter-key', headers })).json(), { configured: true });
+    assert.deepEqual((await app.inject({ url: '/v1/settings/openrouter-allowance', headers })).json(), { configured: true, limit: 10, remaining: 8 });
+    assert.deepEqual(allowanceKeys, [keyA]);
+
+    const threadId = randomUUID();
+    assert.equal((await app.inject({ method: 'POST', url: '/v1/threads', headers, payload: { id: threadId, title: 'Paired chat' } })).statusCode, 200);
+    const jobId = randomUUID();
+    assert.equal((await app.inject({ method: 'POST', url: `/v1/threads/${threadId}/messages`, headers, payload: { id: jobId, prompt: 'Hello', model: 'auto' } })).statusCode, 202);
+    await until(() => store.job(serverId, jobId).status === 'complete');
+    assert.deepEqual(generatedWith, [keyA]);
+  } finally { await app.close(); store.close(); }
+});
+
+test('pairing remains owner-only and rate-limited when the legacy routes are enabled', async () => {
+  const f = await fixture();
+  try {
+    const ownerHeaders = { authorization: `Bearer ${owner}` };
+    const request = () => f.app.inject({ method: 'POST', url: '/v1/device-sessions', headers: ownerHeaders, payload: { deviceId: randomUUID() } });
+    for (let i = 0; i < 10; i++) {
+      const paired = await request();
+      assert.equal(paired.statusCode, 200);
+      assert.equal(paired.json().serverId, f.store.serverID);
+    }
+    assert.equal((await request()).statusCode, 429);
+    assert.notEqual((await session(f, keyA)).serverId, f.store.serverID);
+  } finally { await f.cleanup(); }
+});
+
+test('managed selection preserves a matching existing workspace through rotation and missing configuration', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'neon-managed-'));
+  const path = join(directory, 'data.sqlite');
+  const encryptionKey = randomBytes(32);
+  let store = new Store(path, encryptionKey);
+  let app: Awaited<ReturnType<typeof buildServer>> | undefined;
+  const generatedWith: string[] = [];
+  const reopen = async (options: Options = {}) => {
+    await app?.close();
+    store.close();
+    store = new Store(path, encryptionKey);
+    app = await buildServer({
+      store, token: owner, startWorker: false,
+      validateKey: async () => { assert.fail('Managed mode must not validate uploaded keys'); },
+      provider: async function* (key) { generatedWith.push(key); yield 'Answer'; },
+      ...options,
+    });
+    await app.ready();
+    return app;
+  };
+  try {
+    const ownerId = store.serverID;
+    const ownerHeaders = { authorization: `Bearer ${owner}`, 'x-openchat-server-id': ownerId };
+    store.setKey(ownerId, legacyKey);
+    const deviceId = randomUUID();
+    const original = store.createSession(keyA, deviceId);
+    const unrelated = store.createSession(keyB, randomUUID());
+    const headers = { authorization: `Bearer ${original.token}`, 'x-openchat-server-id': original.serverId };
+    const unrelatedHeaders = { authorization: `Bearer ${unrelated.token}`, 'x-openchat-server-id': unrelated.serverId };
+    const thread = randomUUID();
+    store.createThread(original.serverId, thread, 'Existing chat');
+    const queuedBeforeRotation = store.enqueue(original.serverId, thread, randomUUID(), 'Queued before rotation', 'auto');
+
+    const managed = await reopen({ managedOpenRouterKey: keyA });
+    const pair = (instance: typeof managed) => instance.inject({
+      method: 'POST', url: '/v1/device-sessions', headers: { authorization: `Bearer ${owner}` }, payload: { deviceId },
+    });
+    assert.notEqual(original.serverId, ownerId);
+    assert.deepEqual((await pair(managed)).json(), original);
+    assert.equal((await managed.inject({
+      method: 'POST', url: '/v1/device-sessions', headers: ownerHeaders, payload: { deviceId },
+    })).statusCode, 409);
+    assert.equal((await managed.inject({ url: '/v1/capabilities', headers: ownerHeaders })).json().serverId, ownerId);
+    assert.equal((await managed.inject({ url: `/v1/threads/${thread}`, headers: ownerHeaders })).statusCode, 404);
+    assert.equal((await managed.inject({ url: `/v1/threads/${thread}`, headers })).json().title, 'Existing chat');
+    assert.equal(store.getKey(ownerId), legacyKey);
+    assert.equal(store.getKey(unrelated.serverId), keyB);
+    assert.equal((await managed.inject({ method: 'POST', url: '/v1/sessions', payload: { key: keyA, deviceId } })).statusCode, 409);
+    for (const authenticated of [ownerHeaders, headers, unrelatedHeaders]) {
+      assert.equal((await managed.inject({ method: 'PUT', url: '/v1/settings/openrouter-key', headers: authenticated, payload: { key: keyA } })).statusCode, 409);
+    }
+
+    const rotatedKey = 'sk-or-v1-rotated-test-key';
+    const rotated = await reopen({ managedOpenRouterKey: rotatedKey, startWorker: true });
+    await until(() => store.job(original.serverId, queuedBeforeRotation.id).status === 'complete');
+    assert.deepEqual(generatedWith, [rotatedKey]);
+    assert.deepEqual((await pair(rotated)).json(), original);
+    assert.equal(store.managedWorkspaceId, original.serverId);
+    assert.equal(store.getKey(unrelated.serverId), keyB);
+
+    await reopen({ managedOpenRouterKey: rotatedKey });
+    const queuedBeforeMissing = store.enqueue(original.serverId, thread, randomUUID(), 'Queued before missing key', 'auto');
+    const missing = await reopen({ startWorker: true });
+    assert.deepEqual((await pair(missing)).json(), original);
+    assert.deepEqual((await missing.inject({ url: '/v1/settings/openrouter-key', headers })).json(), { configured: false });
+    assert.deepEqual((await missing.inject({ url: '/v1/settings/openrouter-allowance', headers })).json(), { configured: false, limit: null, remaining: null });
+    assert.equal((await missing.inject({ url: `/v1/threads/${thread}`, headers })).statusCode, 200);
+    assert.equal((await missing.inject({ method: 'POST', url: '/v1/sessions', payload: { key: keyA, deviceId } })).statusCode, 409);
+    assert.equal((await missing.inject({ method: 'PUT', url: '/v1/settings/openrouter-key', headers, payload: { key: keyA } })).statusCode, 409);
+    const unavailable = await missing.inject({
+      method: 'POST', url: `/v1/threads/${thread}/messages`, headers, payload: { id: randomUUID(), prompt: 'Try again', model: 'auto' },
+    });
+    assert.equal(unavailable.statusCode, 409);
+    assert.match(unavailable.json().error, /server administrator must configure an OpenRouter key/);
+    await until(() => store.job(original.serverId, queuedBeforeMissing.id).status === 'failed');
+    assert.match(store.job(original.serverId, queuedBeforeMissing.id).error!, /server administrator must configure an OpenRouter key/);
+    assert.deepEqual(generatedWith, [rotatedKey]);
+  } finally { await app?.close(); store.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('a startup that cannot own the runtime leaves the managed workspace unset', async () => {
+  const f = await fixture({ startWorker: true });
+  await f.app.ready();
+  const contender = new Store(f.path, f.encryptionKey);
+  const app = await buildServer({ store: contender, token: owner, managedOpenRouterKey: keyA });
+  try {
+    await assert.rejects(async () => { await app.ready(); }, /Another backend process owns this database/);
+    assert.equal(contender.managedWorkspaceId, undefined);
+  } finally { await app.close(); contender.close(); await f.cleanup(); }
+});

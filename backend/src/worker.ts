@@ -7,10 +7,10 @@ export class Worker {
   private timer?: NodeJS.Timeout;
   private releaseRuntimeLock?: () => void;
   constructor(private store: Store, private provider: Generate = generate, private concurrency = 2) {}
-  start() {
+  start(prepare?: () => void) {
     // Keep ownership in a separate SQLite file so OS locks survive PID reuse safely.
     this.releaseRuntimeLock = this.store.acquireRuntimeLock();
-    try { this.store.recover(); }
+    try { this.store.recover(); prepare?.(); }
     catch (error) { this.releaseRuntimeLock(); throw error; }
     this.timer = setInterval(() => this.tick(), 100);
     this.timer.unref();
@@ -54,7 +54,7 @@ export class Worker {
     } catch (error) {
       entry.flush();
       // Store's status guard rejects stale output/completions after stop or steer.
-      const safeError = error instanceof Error && /^(OpenRouter HTTP \d+;|Provider |Response exceeded|Conversation exceeds)/.test(error.message)
+      const safeError = error instanceof Error && /^(OpenRouter HTTP \d+;|Provider |Response exceeded|Conversation exceeds|The server administrator must configure an OpenRouter key$)/.test(error.message)
         ? error.message : 'Generation interrupted; partial response saved. Continue explicitly.';
       this.store.finish(job.id, 'failed', safeError);
     } finally { clearInterval(timer); this.running.delete(job.id); }

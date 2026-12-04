@@ -30,8 +30,9 @@ struct Message: Codable, Identifiable, Equatable {
 }
 
 struct Conversation: Codable, Identifiable {
+    static let untitled = "New conversation"
     var id = UUID()
-    var title = "New conversation"
+    var title = Conversation.untitled
     var model = "openrouter/auto"
     var reasoningEffort: ReasoningEffort? = nil
     var messages: [Message] = []
@@ -68,28 +69,11 @@ struct Conversation: Codable, Identifiable {
     }
 }
 
-struct WireMessage: Codable, Equatable {
+struct WireMessage: Encodable, Equatable {
     let role: String
     let content: String
     var images: [String]? = nil
     private enum CodingKeys: String, CodingKey { case role, content }
-    private struct Part: Encodable {
-        let type: String
-        var text: String? = nil
-        var image_url: ImageURL? = nil
-        struct ImageURL: Encodable { let url: String }
-    }
-    func encode(to encoder: Encoder) throws {
-        var values = encoder.container(keyedBy: CodingKeys.self)
-        try values.encode(role, forKey: .role)
-        guard let images, !images.isEmpty else {
-            try values.encode(content, forKey: .content)
-            return
-        }
-        var parts = content.isEmpty ? [] : [Part(type: "text", text: content)]
-        parts += images.map { Part(type: "image_url", image_url: .init(url: $0)) }
-        try values.encode(parts, forKey: .content)
-    }
 }
 enum ReasoningEffort: String, Codable, CaseIterable, Identifiable {
     case none, minimal, low, medium, high, xhigh, max
@@ -130,22 +114,5 @@ struct RouterModel: Decodable, Identifiable {
         id = try values.decode(String.self, forKey: .id)
         name = try values.decode(String.self, forKey: .name)
         reasoningEfforts = try values.decodeIfPresent(Reasoning.self, forKey: .reasoning)?.efforts ?? []
-    }
-}
-
-/// Event framing is independent from network chunk boundaries; comments are ignored.
-struct SSEParser {
-    private var data: [String] = []
-    mutating func consume(_ line: String) -> String? {
-        if line.isEmpty {
-            guard !data.isEmpty else { return nil }
-            defer { data.removeAll(keepingCapacity: true) }
-            return data.joined(separator: "\n")
-        }
-        if line.hasPrefix("data:") {
-            let value = String(line.dropFirst(5))
-            data.append(value.hasPrefix(" ") ? String(value.dropFirst()) : value)
-        }
-        return nil
     }
 }

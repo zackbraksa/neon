@@ -13,31 +13,14 @@ struct ResponseMetadata: Decodable, Equatable {
         self.inputTokens = token(inputTokens); self.outputTokens = token(outputTokens); self.totalTokens = token(totalTokens)
         self.costUSD = costUSD.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
     }
-    private enum Keys: String, CodingKey { case responseModel, inputTokens, outputTokens, totalTokens, costUSD, model, usage, prompt_tokens, completion_tokens, total_tokens, cost }
+    private enum Keys: String, CodingKey { case responseModel, inputTokens, outputTokens, totalTokens, costUSD }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: Keys.self)
         self.init(responseModel: try? values.decode(String.self, forKey: .responseModel),
                   inputTokens: try? values.decode(Int.self, forKey: .inputTokens), outputTokens: try? values.decode(Int.self, forKey: .outputTokens),
                   totalTokens: try? values.decode(Int.self, forKey: .totalTokens), costUSD: try? values.decode(Double.self, forKey: .costUSD))
     }
-    static func provider(_ data: Data) -> ResponseMetadata {
-        struct Provider: Decodable {
-            let metadata: ResponseMetadata
-            init(from decoder: Decoder) throws {
-                let values = try decoder.container(keyedBy: Keys.self)
-                let usage = try? values.nestedContainer(keyedBy: Keys.self, forKey: .usage)
-                metadata = ResponseMetadata(responseModel: try? values.decode(String.self, forKey: .model),
-                    inputTokens: try? usage?.decode(Int.self, forKey: .prompt_tokens), outputTokens: try? usage?.decode(Int.self, forKey: .completion_tokens),
-                    totalTokens: try? usage?.decode(Int.self, forKey: .total_tokens), costUSD: try? usage?.decode(Double.self, forKey: .cost))
-            }
-        }
-        return (try? JSONDecoder().decode(Provider.self, from: data).metadata) ?? ResponseMetadata()
-    }
     var hasValues: Bool { responseModel != nil || inputTokens != nil || outputTokens != nil || totalTokens != nil || costUSD != nil }
-    func merging(_ value: ResponseMetadata) -> ResponseMetadata {
-        ResponseMetadata(responseModel: value.responseModel ?? responseModel, inputTokens: value.inputTokens ?? inputTokens,
-                         outputTokens: value.outputTokens ?? outputTokens, totalTokens: value.totalTokens ?? totalTokens, costUSD: value.costUSD ?? costUSD)
-    }
     var caption: String? {
         var parts: [String] = []
         if let totalTokens { parts.append("\(totalTokens.formatted()) tokens") }

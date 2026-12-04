@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 struct TranscriptScrollMetrics: Equatable {
     let offset: CGFloat
@@ -51,5 +52,48 @@ struct TranscriptScrollState {
     }
     mutating func requestBottom() {
         following = true
+    }
+}
+
+@Observable
+final class TranscriptScrollTracker {
+    enum Adjustment { case immediate, animated }
+
+    @ObservationIgnored private var state = TranscriptScrollState()
+    @ObservationIgnored private var animatingGrowth = false
+    private(set) var showsArrow = false
+    var interacting: Bool { state.interacting }
+
+    func receive(_ next: TranscriptScrollMetrics, animateGrowth: Bool) -> Adjustment? {
+        let previous = state.metrics
+        let shouldFollow = state.receive(next)
+        if !state.following || next.isNearBottom { animatingGrowth = false }
+        defer { updateArrow() }
+        guard shouldFollow, next.distanceFromBottom > 0.5 else { return nil }
+        if animateGrowth, let previous, next.viewportMatches(previous),
+           next.contentHeight - previous.contentHeight >= 0.5 {
+            animatingGrowth = true
+            return .animated
+        }
+        return .immediate
+    }
+
+    func interactionBegan() {
+        state.interactionBegan()
+        animatingGrowth = false
+        updateArrow()
+    }
+
+    func scrollBecameIdle() -> Bool {
+        animatingGrowth = false
+        updateArrow()
+        return state.interacting && state.interactionEnded()
+    }
+
+    func requestBottom() { state.requestBottom() }
+
+    private func updateArrow() {
+        let visible = state.showsArrow && !animatingGrowth
+        if showsArrow != visible { showsArrow = visible }
     }
 }

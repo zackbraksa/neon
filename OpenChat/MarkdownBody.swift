@@ -1,28 +1,71 @@
 import SwiftUI
 
-struct MarkdownBody: View {
+struct MarkdownBody: View, Equatable {
     let content: String
     let streaming: Bool
-    @State private var blocks: [MarkdownBlock] = []
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(iOS)
+    @ScaledMetric(relativeTo: .body) private var paragraphGap: CGFloat = 14
+    @ScaledMetric(relativeTo: .body) private var compactGap: CGFloat = 8
+    @ScaledMetric(relativeTo: .body) private var sectionGap: CGFloat = 22
+    #endif
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            ForEach(blocks) { block in MarkdownBlockView(block: block).equatable() }
+        let blocks = MarkdownDocument.parse(content)
+        blockStack(blocks)
+            .font(ChatAppearance.body)
+            .animation(streaming && !reduceMotion ? .easeOut(duration: 0.14) : nil, value: blocks.last?.id)
+            .environment(\.openURL, OpenURLAction { url in
+                ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
+            })
+    }
+
+    @ViewBuilder private func blockStack(_ blocks: [MarkdownBlock]) -> some View {
+        #if os(iOS)
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
+                MarkdownBlockView(block: block).equatable()
+                    .padding(.top, index == 0 ? 0 : gap(after: blocks[index - 1].kind, before: block.kind))
+                    .transition(.opacity)
+            }
         }
-        .font(ChatAppearance.body)
-        .onChange(of: content, initial: true) { blocks = MarkdownDocument.parse(content) }
-        .environment(\.openURL, OpenURLAction { url in
-            ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
-        })
+        #else
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(blocks) { block in
+                MarkdownBlockView(block: block).equatable().transition(.opacity)
+            }
+        }
+        #endif
+    }
+
+    #if os(iOS)
+    private func gap(after previous: MarkdownBlock.Kind, before next: MarkdownBlock.Kind) -> CGFloat {
+        switch (previous, next) {
+        case (.heading, _), (.list, .list): compactGap
+        case (_, .heading): sectionGap
+        default: paragraphGap
+        }
+    }
+    #endif
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.content == rhs.content && lhs.streaming == rhs.streaming
     }
 }
 private struct MarkdownBlockView: View, Equatable {
     let block: MarkdownBlock
+    #if os(iOS)
+    @ScaledMetric(relativeTo: .body) private var markerWidth: CGFloat = 26
+    #else
+    private let markerWidth: CGFloat = 18
+    #endif
+
     var body: some View {
         switch block.kind {
         case .paragraph:
             SelectableText(text: inline(block.text))
         case .heading(let level):
-            Text(inline(block.text)).font(level == 1 ? .title2.bold() : ChatAppearance.headline).textSelection(.enabled)
+            Text(inline(block.text)).font(headingFont(level)).textSelection(.enabled)
                 .accessibilityAddTraits(.isHeader)
         case .code(let language):
             VStack(alignment: .leading, spacing: 10) {
@@ -43,7 +86,11 @@ private struct MarkdownBlockView: View, Equatable {
             }.fixedSize(horizontal: false, vertical: true)
         case .list(let marker):
             HStack(alignment: .top, spacing: 10) {
-                Text(marker).foregroundStyle(.secondary).frame(minWidth: 18, alignment: .trailing)
+                Text(marker).foregroundStyle(.secondary)
+                    #if os(iOS)
+                    .fixedSize(horizontal: true, vertical: false)
+                    #endif
+                    .frame(minWidth: markerWidth, alignment: .trailing)
                 SelectableText(text: inline(block.text))
             }
         case .rule:
@@ -63,6 +110,16 @@ private struct MarkdownBlockView: View, Equatable {
             }.background(.quaternary.opacity(0.25), in: .rect(cornerRadius: 10))
         }
     }
+
+    private func headingFont(_ level: Int) -> Font {
+        #if os(iOS)
+        if level == 2 { return .title3.weight(.semibold) }
+        #endif
+        return level == 1 ? .title2.bold() : ChatAppearance.headline
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.block == rhs.block }
+
     private func inline(_ text: String) -> AttributedString {
         var value = (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
         for run in value.runs {

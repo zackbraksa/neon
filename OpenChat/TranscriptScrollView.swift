@@ -2,9 +2,10 @@ import SwiftUI
 
 struct TranscriptScrollView<Content: View>: View {
     let bottomRequest: Int
+    let streaming: Bool
     @ViewBuilder let content: Content
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var scroll = TranscriptScrollState()
+    @State private var scroll = TranscriptScrollTracker()
     @Namespace private var coordinateSpace
     private let bottomID = "transcript-bottom"
 
@@ -12,10 +13,10 @@ struct TranscriptScrollView<Content: View>: View {
         ScrollViewReader { proxy in
             observedScroll(proxy: proxy)
                 .scrollDismissesKeyboard(.interactively)
-                .onChange(of: bottomRequest) { requestBottom(proxy, animated: false) }
+                .onChange(of: bottomRequest) { requestBottom(proxy) }
                 .overlay(alignment: .bottomTrailing) {
                     if scroll.showsArrow {
-                        Button { requestBottom(proxy, animated: true) } label: { Image(systemName: "arrow.down") }
+                        Button { requestBottom(proxy, animation: .easeOut(duration: 0.2)) } label: { Image(systemName: "arrow.down") }
                             .buttonStyle(ChatRoundButtonStyle()).padding(16)
                             .accessibilityLabel("Go to latest response")
                     }
@@ -33,13 +34,17 @@ struct TranscriptScrollView<Content: View>: View {
                                             viewportHeight: geometry.containerSize.height,
                                             viewportWidth: geometry.containerSize.width)
                 } action: { _, next in
-                    if scroll.receive(next) { scrollToBottom(proxy, animated: false) }
+                    #if os(iOS)
+                    follow(next, proxy: proxy, animateGrowth: streaming)
+                    #else
+                    follow(next, proxy: proxy)
+                    #endif
                 }
                 .onScrollPhaseChange { _, phase in
                     switch phase {
                     case .tracking, .interacting, .decelerating: scroll.interactionBegan()
                     case .idle:
-                        if scroll.interactionEnded() { scrollToBottom(proxy, animated: false) }
+                        if scroll.scrollBecameIdle() { scrollToBottom(proxy) }
                     default: break
                     }
                 }
@@ -56,12 +61,12 @@ struct TranscriptScrollView<Content: View>: View {
                           viewport.height > 0, frame.height > 0 else { return }
                     let next = TranscriptScrollMetrics(offset: -frame.minY, contentHeight: frame.height,
                                                        viewportHeight: viewport.height, viewportWidth: viewport.width)
-                    if scroll.receive(next) { scrollToBottom(proxy, animated: false) }
+                    follow(next, proxy: proxy)
                 }
                 .simultaneousGesture(DragGesture(minimumDistance: 6).onChanged { value in
                     if abs(value.translation.height) > abs(value.translation.width) { scroll.interactionBegan() }
                 }.onEnded { _ in
-                    if scroll.interacting && scroll.interactionEnded() { scrollToBottom(proxy, animated: false) }
+                    if scroll.scrollBecameIdle() { scrollToBottom(proxy) }
                 })
         }
     }
@@ -94,14 +99,19 @@ struct TranscriptScrollView<Content: View>: View {
         Color.clear.frame(height: 25).id(bottomID)
     }
 
-    private func requestBottom(_ proxy: ScrollViewProxy, animated: Bool) {
-        scroll.requestBottom()
-        scrollToBottom(proxy, animated: animated)
+    private func follow(_ metrics: TranscriptScrollMetrics, proxy: ScrollViewProxy, animateGrowth: Bool = false) {
+        guard let adjustment = scroll.receive(metrics, animateGrowth: animateGrowth && !reduceMotion) else { return }
+        scrollToBottom(proxy, animation: adjustment == .animated ? .easeOut(duration: 0.12) : nil)
     }
-    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
+
+    private func requestBottom(_ proxy: ScrollViewProxy, animation: Animation? = nil) {
+        scroll.requestBottom()
+        scrollToBottom(proxy, animation: animation)
+    }
+    private func scrollToBottom(_ proxy: ScrollViewProxy, animation: Animation? = nil) {
         guard !scroll.interacting else { return }
-        if animated && !reduceMotion {
-            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(bottomID, anchor: .bottom) }
+        if let animation, !reduceMotion {
+            withAnimation(animation) { proxy.scrollTo(bottomID, anchor: .bottom) }
         } else {
             var transaction = Transaction()
             transaction.disablesAnimations = true

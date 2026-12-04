@@ -1,9 +1,9 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "Neon conversation and key allowance API",
+    "title": "Neon device session, conversation and key allowance API",
     "version": "1.0.0",
-    "description": "Scoped description of conversation metadata, archive browsing, permanent deletion, message image inputs, reasoning effort and key allowance endpoints. Other Neon routes are documented in README.md."
+    "description": "Scoped description of device pairing, conversation metadata, archive browsing, permanent deletion, message image inputs, reasoning effort and key allowance endpoints. Other Neon routes are documented in README.md."
   },
   "servers": [
     {
@@ -11,6 +11,83 @@
     }
   ],
   "paths": {
+    "/v1/device-sessions": {
+      "post": {
+        "summary": "Pair a device with the Neon server",
+        "description": "Use the server's API_TOKEN bearer credential to pair with the server-managed workspace or original owner workspace. Retrying with the same device ID returns the same device session. The backend obtains its OpenRouter key from OPENROUTER_API_KEY in server-managed mode.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-OpenChat-Server-ID",
+            "in": "header",
+            "required": false,
+            "description": "Expected pairing workspace identity.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["deviceId"],
+                "properties": {
+                  "deviceId": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Device session; Cache-Control: no-store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["token", "serverId"],
+                  "properties": {
+                    "token": {
+                      "type": "string",
+                      "description": "Opaque Neon device session credential."
+                    },
+                    "serverId": {
+                      "type": "string",
+                      "format": "uuid",
+                      "description": "Stable workspace identity for the device session."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid device ID or request body"
+          },
+          "401": {
+            "description": "Missing or invalid Neon server access token"
+          },
+          "409": {
+            "description": "Workspace identity mismatch"
+          },
+          "429": {
+            "description": "Pairing rate limit or workspace device limit exceeded"
+          }
+        }
+      }
+    },
     "/v1/settings/openrouter-allowance": {
       "get": {
         "summary": "Read the current workspace API key spending allowance",
@@ -469,7 +546,7 @@
     "/v1/threads/{id}": {
       "patch": {
         "summary": "Rename or pin an existing conversation",
-        "description": "At least one property is required. A metadata change increments revision once; an identical update leaves revision unchanged. Archived conversations cannot be updated.",
+        "description": "At least one property is required. Clients can send expectedTitle with title when conditionalConversationTitles is true. The server applies the patch only if expectedTitle exactly matches the stored title. A metadata change increments revision once. An identical update leaves revision unchanged. Archived conversations cannot be updated.",
         "security": [
           {
             "bearerAuth": []
@@ -504,11 +581,22 @@
                 "type": "object",
                 "additionalProperties": false,
                 "minProperties": 1,
+                "dependentRequired": {
+                  "expectedTitle": [
+                    "title"
+                  ]
+                },
                 "properties": {
                   "title": {
                     "type": "string",
                     "minLength": 1,
                     "description": "Trimmed before validation. Must contain 1 to 200 UTF-16 code units after trimming."
+                  },
+                  "expectedTitle": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": "The stored title as previously returned by the server. Must contain 1 to 200 UTF-16 code units. Compared exactly, including case and whitespace."
                   },
                   "pinned": {
                     "type": "boolean"
@@ -596,7 +684,7 @@
                 }
               }
             },
-            "description": "Malformed request or title not 1 to 200 UTF-16 code units after trimming"
+            "description": "Malformed request, missing title when expectedTitle is present, or title length outside the permitted UTF-16 range"
           },
           "401": {
             "content": {
@@ -650,7 +738,7 @@
                 }
               }
             },
-            "description": "Workspace identity pin mismatch"
+            "description": "Workspace identity pin mismatch or expectedTitle differs from the stored title. The title, pin and revision are unchanged."
           },
           "410": {
             "content": {
@@ -994,7 +1082,7 @@
     "/v1/capabilities": {
       "get": {
         "summary": "Read workspace capabilities",
-        "description": "conversationMetadata=true enables Pin and Rename. Older backends omit this field; clients treat omission as unsupported. reasoningEffort=true enables optional per-message reasoning effort. Older backends omit it; clients must omit the request field when unsupported. conversationDeletion=true enables permanent deletion; older backends omit it and clients keep deletion unavailable for synced conversations.",
+        "description": "conversationMetadata=true enables Pin and Rename. conditionalConversationTitles=true enables expectedTitle on conversation updates. reasoningEffort=true enables optional per-message reasoning effort. conversationDeletion=true enables permanent deletion. Older backends may omit these capabilities. Clients treat omission as unsupported.",
         "security": [
           {
             "bearerAuth": []
@@ -1012,6 +1100,7 @@
                     "push",
                     "backgroundJobs",
                     "conversationMetadata",
+                    "conditionalConversationTitles",
                     "archiveBrowsing",
                     "reasoningEffort",
                     "conversationDeletion"
@@ -1029,6 +1118,10 @@
                     },
                     "conversationMetadata": {
                       "type": "boolean"
+                    },
+                    "conditionalConversationTitles": {
+                      "type": "boolean",
+                      "const": true
                     },
                     "archiveBrowsing": {
                       "type": "boolean",
@@ -2130,7 +2223,7 @@
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Neon device-session token or legacy owner credential"
+        "description": "Neon device-session token or server owner API_TOKEN. Device pairing requires API_TOKEN."
       }
     }
   }

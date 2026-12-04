@@ -56,41 +56,6 @@ private final class MetadataURLProtocol: URLProtocol {
         XCTAssertNil(try JSONDecoder().decode(Message.self, from: JSONSerialization.data(withJSONObject: old)).responseMetadata.caption)
     }
 
-    func testDirectStreamParsesMetadataIndependentlyOfResponseText() async throws {
-        let configuration = URLSessionConfiguration.ephemeral; configuration.protocolClasses = [MetadataURLProtocol.self]
-        let session = URLSession(configuration: configuration)
-        defer { MetadataURLProtocol.handler = nil; session.invalidateAndCancel() }
-        let events = """
-        data: {"model":"anthropic/claude","choices":[{"delta":{"content":"Hello"}}]}
-
-        data: {"model":"anthropic/claude","choices":[]}
-
-        data: {"model":"anthropic/claude","choices":[]}
-
-        data: {"model":[],"usage":{"prompt_tokens":-1,"completion_tokens":3,"total_tokens":"bad","cost":"bad"},"choices":[{"delta":{"content":" world"},"finish_reason":"stop"}]}
-
-        data: {"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13,"cost":0.0042},"choices":[]}
-
-        data: [DONE]
-
-
-        """
-        MetadataURLProtocol.handler = { request in
-            let stream = request.httpBodyStream
-            var data = request.httpBody ?? Data()
-            if let stream { stream.open(); defer { stream.close() }; var buffer = [UInt8](repeating: 0, count: 2048); while true { let count = stream.read(&buffer, maxLength: buffer.count); if count <= 0 { break }; data.append(contentsOf: buffer.prefix(count)) } }
-            let body = try JSONSerialization.jsonObject(with: data) as! [String: Any]
-            XCTAssertEqual(body["model"] as? String, "openrouter/auto"); XCTAssertNil(body["usage"]); XCTAssertNil(body["stream_options"])
-            return Data(events.utf8)
-        }
-        var text = ""; var metadata = Message(role: .assistant, content: ""); var metadataUpdates = 0
-        try await OpenRouter(session: session).stream(key: "synthetic-test-key", model: "openrouter/auto", messages: [], onMetadata: { metadata.applyMetadata($0); metadataUpdates += 1 }) { text += $0 }
-        XCTAssertEqual(text, "Hello world"); XCTAssertEqual(metadata.responseModel, "anthropic/claude")
-        XCTAssertEqual(metadata.inputTokens, 10); XCTAssertEqual(metadata.outputTokens, 3)
-        XCTAssertEqual(metadata.totalTokens, 13); XCTAssertEqual(metadata.costUSD, 0.0042)
-        XCTAssertEqual(metadataUpdates, 3)
-    }
-
     func testRemoteStatusMetadataUsesJobIdentityAndPersistsToCache() async throws {
         let configuration = URLSessionConfiguration.ephemeral; configuration.protocolClasses = [MetadataURLProtocol.self]
         let session = URLSession(configuration: configuration)

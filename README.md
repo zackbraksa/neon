@@ -14,6 +14,7 @@ Unzip the download and move **Neon.app** to Applications. Requires macOS 14 or l
 
 - Branch a conversation by editing an earlier prompt while keeping the original.
 - Queue follow-up messages while a reply is running.
+- Automatically title new chats from the first text prompt with Apple Intelligence. Older devices and servers without conditional title updates keep the prompt-based title.
 - Sync OpenRouter chats across devices and let replies finish in the background.
 
 ## Build from source
@@ -33,9 +34,11 @@ For iPhone or iPad development, run `xcodegen generate` and open `OpenChat.xcode
 
 **Ollama on Mac.** Start [Ollama](https://ollama.com/) with a model installed, then choose **Use Ollama on this Mac**. Chats stay on that Mac. Choose a local model for on-device processing.
 
-**OpenRouter.** Follow the [backend setup guide](backend/README.md), then enter your OpenRouter API key in Neon. The app defaults to `http://localhost:8080`. To connect to a server from another device, set `NEON_BACKEND_URL` in [project.yml](project.yml) to your server’s HTTPS URL before generating the Xcode project. The Mac runner also accepts it as an environment variable.
+**OpenRouter.** Set `OPENROUTER_API_KEY` on your [Neon backend](backend/README.md). In the app, enter your server’s HTTPS URL and its Neon server access token (`API_TOKEN`). The app exchanges that token for a device session saved in Keychain. To switch servers later, open **Settings → Neon server**. Neon keeps chats, drafts, and queued messages separate for each server and workspace.
 
-The backend stores synced chat text and images and sends relevant content to OpenRouter and the model provider to generate replies. The backend encrypts your API key. Chat text and images are stored unencrypted in SQLite.
+For a backend running on the same device, Neon also accepts loopback HTTP URLs such as `http://localhost:8080`, the default in source builds. Builders can set `NEON_BACKEND_URL` in [project.yml](project.yml) or through the Mac runner to change the initial default.
+
+The backend uses the server-configured OpenRouter key to generate replies. It stores synced chat text and images unencrypted in SQLite and sends relevant content to OpenRouter and the model provider.
 
 ## License
 

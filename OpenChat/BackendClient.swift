@@ -14,7 +14,7 @@ struct BackendCredentials: Codable, Equatable {
 
     static func endpoint(_ address: String) throws -> URL {
         guard var parts = URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let host = parts.host, parts.user == nil, parts.password == nil,
+              let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil,
               parts.query == nil, parts.fragment == nil,
               parts.scheme == "https" || (parts.scheme == "http" && ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host)) else {
             throw RouterError(message: "Use an HTTPS server address, or HTTP on localhost for development.")
@@ -24,12 +24,38 @@ struct BackendCredentials: Codable, Equatable {
         return url
     }
 }
+
+final class BackendRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 struct BackendFailure: LocalizedError {
     let status: Int
     let message: String
     var errorDescription: String? { message }
+
+    init(status: Int, message: String? = nil) {
+        self.status = status
+        if let message {
+            self.message = message
+            return
+        }
+        self.message = switch status {
+        case 300..<400: "The Neon server redirected the request. Check the server URL in Settings."
+        case 401: "Your Neon session was rejected. Reconnect to your server in Settings."
+        case 403: "The Neon server blocked access (403). If it requires a private network like Tailscale, connect to it and try again."
+        case 408: "The Neon server took too long to respond. Try again."
+        case 429: "The Neon server is receiving too many requests. Wait a moment and try again."
+        case 500..<600: "The Neon server is having trouble responding. Try again in a moment."
+        case 0: "Neon received an unexpected response. Check the server URL and try again."
+        default: "Neon couldn’t complete the request (\(status)). Try again."
+        }
+    }
 }
-struct BackendCapabilities: Decodable { let push: Bool; let backgroundJobs: Bool; let serverId: UUID; let conversationMetadata: Bool?; let archiveBrowsing: Bool?; let conversationDeletion: Bool?; let reasoningEffort: Bool?; let imageInputs: Bool? }
+struct BackendCapabilities: Decodable { let push: Bool; let backgroundJobs: Bool; let serverId: UUID; let conversationMetadata: Bool?; let archiveBrowsing: Bool?; let conversationDeletion: Bool?; let reasoningEffort: Bool?; let imageInputs: Bool?; let conditionalConversationTitles: Bool? }
 struct KeyState: Decodable { let configured: Bool }
 struct BackendThread: Decodable {
     let id: UUID
@@ -156,7 +182,7 @@ final class BackendClient {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 40
         configuration.timeoutIntervalForResource = 3600
-        self.session = session ?? URLSession(configuration: configuration)
+        self.session = session ?? URLSession(configuration: configuration, delegate: BackendRedirectDelegate(), delegateQueue: nil)
     }
     func request(_ path: String, method: String = "GET", body: Data? = nil, query: [URLQueryItem] = []) -> URLRequest {
         var components = URLComponents(url: credentials.url.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
@@ -181,13 +207,14 @@ final class BackendClient {
         let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
-            throw BackendFailure(status: status, message: (try? JSONDecoder().decode(Failure.self, from: data).error) ?? "Server request failed (\(status)).")
+            throw BackendFailure(status: status, message: try? JSONDecoder().decode(Failure.self, from: data).error)
         }
         return try JSONDecoder().decode(T.self, from: data)
     }
-    func createThread(_ chat: Conversation, supportsMetadata: Bool = false) async throws {
+    @discardableResult
+    func createThread(_ chat: Conversation, supportsMetadata: Bool = false) async throws -> BackendThread {
         struct Body: Encodable { let id: UUID; let title: String; let pinned: Bool? }
-        let _: BackendThread = try await send("v1/threads", body: Body(id: chat.id, title: chat.title, pinned: supportsMetadata ? chat.isPinned : nil))
+        return try await send("v1/threads", body: Body(id: chat.id, title: chat.title, pinned: supportsMetadata ? chat.isPinned : nil))
     }
     func submit(_ pending: PendingSend) async throws -> BackendJob {
         if let source = pending.sourceThreadID, let target = pending.targetJobID {
@@ -210,7 +237,7 @@ final class BackendClient {
         request.setValue(String(job.content.utf16.count), forHTTPHeaderField: "Last-Event-ID")
         let (bytes, response) = try await session.bytes(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200 else { throw BackendFailure(status: status, message: "Response connection failed (\(status)).") }
+        guard status == 200 else { throw BackendFailure(status: status) }
         var parser = BackendEventParser()
         var line = Data()
         for try await byte in bytes {

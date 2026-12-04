@@ -360,6 +360,74 @@ test('Swift uppercase UUIDs round-trip through API and settings do not disclose 
     const capabilities = (await app.inject({ url: '/v1/capabilities', headers })).json();
     assert.equal(capabilities.serverId, f.store.serverID);
     assert.equal(capabilities.conversationMetadata, true);
+    assert.equal(capabilities.conditionalConversationTitles, true);
+  } finally { await app.close(); f.cleanup(); }
+});
+
+test('conditional title updates compare the exact stored title and preserve newer metadata on a conflict', async () => {
+  const f = fixture(); const app = await buildServer({ store: f.store, token, startWorker: false });
+  const headers = { authorization: `Bearer ${token}` };
+  const id = randomUUID();
+  const original = '  Cafe\u0301  ';
+  f.store.createThread(f.store.serverID, id, original);
+  const url = `/v1/threads/${id}`;
+  try {
+    for (const expectedTitle of [original.trim(), original.normalize(), original.toLowerCase()]) {
+      const conflict = await app.inject({ method: 'PATCH', url, headers, payload: { title: 'Generated', expectedTitle, pinned: true } });
+      assert.equal(conflict.statusCode, 409);
+      assert.deepEqual(conflict.json(), { error: 'Conversation title changed' });
+    }
+    const changed = await app.inject({ method: 'PATCH', url, headers, payload: { title: '  Generated  ', expectedTitle: original, pinned: true } });
+    assert.equal(changed.statusCode, 200);
+    assert.equal(changed.json().title, 'Generated');
+    assert.equal(changed.json().pinned, 1);
+    assert.equal(changed.json().revision, 1);
+
+    const noOp = await app.inject({ method: 'PATCH', url, headers, payload: { title: 'Generated', expectedTitle: 'Generated' } });
+    assert.equal(noOp.statusCode, 200);
+    assert.deepEqual(noOp.json(), changed.json());
+
+    const manual = await app.inject({ method: 'PATCH', url, headers, payload: { title: 'Manual title' } });
+    assert.equal(manual.statusCode, 200);
+    const stale = await app.inject({ method: 'PATCH', url, headers, payload: { title: 'Stale', expectedTitle: 'Generated', pinned: false } });
+    assert.equal(stale.statusCode, 409);
+    assert.deepEqual((await app.inject({ url, headers })).json(), { ...manual.json(), jobs: [] });
+  } finally { await app.close(); f.cleanup(); }
+});
+
+test('conditional title updates validate the exact UTF-16 length and require a new title', async () => {
+  const f = fixture(); const app = await buildServer({ store: f.store, token, startWorker: false });
+  const headers = { authorization: `Bearer ${token}` };
+  const url = `/v1/threads/${f.thread}`;
+  const expectedTitle = '🙂'.repeat(100);
+  try {
+    for (const payload of [
+      { expectedTitle: 'Test' }, { expectedTitle: 'Test', pinned: true },
+      { expectedTitle: 'Test', title: '  ' }, { expectedTitle: 42, title: 'Generated' },
+      { expectedTitle: null, title: 'Generated' }, { expectedTitle: '', title: 'Generated' },
+      { expectedTitle: `${expectedTitle}x`, title: 'Generated' },
+    ]) {
+      assert.equal((await app.inject({ method: 'PATCH', url, headers, payload })).statusCode, 400, JSON.stringify(payload));
+    }
+    assert.equal(f.store.thread(f.store.serverID, f.thread).revision, 0);
+    assert.equal((await app.inject({ method: 'PATCH', url, headers, payload: { title: expectedTitle } })).statusCode, 200);
+    assert.equal((await app.inject({ method: 'PATCH', url, headers, payload: { title: 'Generated', expectedTitle } })).statusCode, 200);
+  } finally { await app.close(); f.cleanup(); }
+});
+
+test('conditional title updates check workspace and archive before comparing titles', async () => {
+  const f = fixture(); const app = await buildServer({ store: f.store, token, startWorker: false });
+  const other = f.store.createSession('sk-or-synthetic-other-title-workspace', randomUUID());
+  const url = `/v1/threads/${f.thread}`;
+  const payload = { title: 'Generated', expectedTitle: 'Wrong title', pinned: true };
+  try {
+    const foreign = await app.inject({ method: 'PATCH', url, headers: { authorization: `Bearer ${other.token}` }, payload });
+    assert.equal(foreign.statusCode, 404);
+    f.store.archive(f.store.serverID, f.thread);
+    const archived = f.store.thread(f.store.serverID, f.thread, true);
+    const result = await app.inject({ method: 'PATCH', url, headers: { authorization: `Bearer ${token}` }, payload });
+    assert.equal(result.statusCode, 410);
+    assert.deepEqual(f.store.thread(f.store.serverID, f.thread, true), archived);
   } finally { await app.close(); f.cleanup(); }
 });
 

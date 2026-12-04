@@ -1,6 +1,25 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 enum ChatAppearance {
+    static func menuActionLabel(_ title: Text, systemImage: String, destructive: Bool = false) -> some View {
+        Label {
+            title
+        } icon: {
+            #if os(iOS)
+            if let symbol = UIImage(systemName: systemImage) {
+                Image(uiImage: symbol.withTintColor(destructive ? .systemRed : .white, renderingMode: .alwaysOriginal))
+            } else {
+                Image(systemName: systemImage)
+            }
+            #else
+            Image(systemName: systemImage)
+            #endif
+        }
+    }
+
     #if os(macOS)
     static let body = Font.system(size: 15)
     static let subheadline = Font.system(size: 14)

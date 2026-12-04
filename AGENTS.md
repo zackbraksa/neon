@@ -12,6 +12,24 @@ DirectChatStore owns direct mode; RemoteChatStore owns backend sync and the dura
 - Prefer the in-app Browser for web QA. Boot simulators on demand and shut down only the devices you booted.
 - Use `gh` for GitHub operations and verify the active identity is `zackbraksa`, including the identity used for pushes. External writes and deployments require authorization for the action and target.
 
+## App icons
+
+Use the [app-icon-design skill](.agents/skills/app-icon-design/SKILL.md) for app icon work.
+
+## Native design skills
+
+Load the local guide that matches the UI work.
+
+- [`$ios-action-design`](.agents/skills/ios-action-design/SKILL.md)
+- [`$ios-editor-design`](.agents/skills/ios-editor-design/SKILL.md)
+- [`$ios-list-design`](.agents/skills/ios-list-design/SKILL.md)
+- [`$ios-navigation-design`](.agents/skills/ios-navigation-design/SKILL.md)
+- [`$ios-settings-design`](.agents/skills/ios-settings-design/SKILL.md)
+- [`$ios-state-design`](.agents/skills/ios-state-design/SKILL.md)
+- [`$macos-command-design`](.agents/skills/macos-command-design/SKILL.md)
+- [`$macos-settings-design`](.agents/skills/macos-settings-design/SKILL.md)
+- [`$macos-workspace-design`](.agents/skills/macos-workspace-design/SKILL.md)
+
 ## GitHub recommendations
 
 - Never recommend a small or little-known GitHub repository whose legitimacy

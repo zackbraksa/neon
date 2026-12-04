@@ -1,0 +1,4 @@
+interface:
+  display_name: "App Icon Design"
+  short_description: "Create porcelain-and-glass adaptive app icons"
+  default_prompt: "Use $app-icon-design to design and integrate an app icon with default, dark, tinted and clear appearances."

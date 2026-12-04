@@ -14,6 +14,7 @@ export class APIError extends Error {
 export class Store {
   readonly db: DatabaseSync;
   private runtimeLock?: DatabaseSync;
+  private managedOpenRouterKey?: string;
   constructor(path: string, private key: Buffer) {
     if (key.length !== 32) throw new Error('Encryption key must contain 32 bytes');
     this.db = new DatabaseSync(path);
@@ -94,6 +95,18 @@ export class Store {
     catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
   get serverID(): string { return this.db.prepare('SELECT value FROM metadata WHERE name=?').get('server-id')!.value as string; }
+  get managedWorkspaceId(): string | undefined {
+    return this.db.prepare('SELECT value FROM metadata WHERE name=?').get('managed-workspace-v1')?.value as string | undefined;
+  }
+  prepareManagedOpenRouterKey(key: string | undefined) {
+    if (key && !this.managedWorkspaceId) {
+      this.transaction(() => {
+        const workspace = this.db.prepare('SELECT id FROM workspaces WHERE keyFingerprint=?').get(this.fingerprint(key));
+        this.db.prepare('INSERT INTO metadata VALUES(?,?)').run('managed-workspace-v1', workspace?.id ?? this.serverID);
+      });
+    }
+    this.managedOpenRouterKey = key;
+  }
   acquireRuntimeLock(): () => void {
     if (this.runtimeLock) throw new Error('Another backend process owns this database');
     const path = this.db.location();
@@ -129,6 +142,7 @@ export class Store {
     return Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString('utf8');
   }
   hasKey(workspaceId: string): boolean {
+    if (workspaceId === this.managedWorkspaceId) return Boolean(this.managedOpenRouterKey);
     return Boolean(this.db.prepare('SELECT keyCipher FROM workspaces WHERE id=?').get(workspaceId)?.keyCipher);
   }
   setKey(workspaceId: string, value: string) {
@@ -141,6 +155,10 @@ export class Store {
     });
   }
   getKey(workspaceId: string): string {
+    if (workspaceId === this.managedWorkspaceId) {
+      if (!this.managedOpenRouterKey) throw new APIError(409, 'The server administrator must configure an OpenRouter key');
+      return this.managedOpenRouterKey;
+    }
     const row = this.db.prepare('SELECT keyCipher FROM workspaces WHERE id=?').get(workspaceId) as { keyCipher: string | null } | undefined;
     if (!row?.keyCipher) throw new APIError(409, 'Configure an OpenRouter key first');
     return this.decrypt(row.keyCipher);
@@ -155,16 +173,22 @@ export class Store {
         workspace = { id: randomUUID() };
         this.db.prepare('INSERT INTO workspaces VALUES(?,?,?,?)').run(workspace.id, fingerprint, this.encrypt(key), Date.now());
       }
-      const token = createHmac('sha256', this.key).update('neon-session\0').update(workspace.id).update('\0').update(deviceId).digest('base64url');
-      const tokenHash = createHash('sha256').update(token).digest('hex');
-      const existing = this.db.prepare('SELECT tokenHash FROM sessions WHERE workspaceId=? AND deviceId=?').get(workspace.id, deviceId);
-      if (!existing) {
-        if ((this.db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE workspaceId=?').get(workspace.id)!.count as number) >= 100)
-          throw new APIError(429, 'This workspace has reached its device limit');
-        this.db.prepare('INSERT INTO sessions VALUES(?,?,?,?)').run(workspace.id, deviceId, tokenHash, Date.now());
-      }
-      return { token, serverId: workspace.id };
+      return this.createWorkspaceSession(workspace.id, deviceId);
     });
+  }
+  pairDevice(workspaceId: string, deviceId: string): { token: string; serverId: string } {
+    return this.transaction(() => this.createWorkspaceSession(workspaceId, deviceId));
+  }
+  private createWorkspaceSession(workspaceId: string, deviceId: string): { token: string; serverId: string } {
+    const token = createHmac('sha256', this.key).update('neon-session\0').update(workspaceId).update('\0').update(deviceId).digest('base64url');
+    const tokenHash = createHash('sha256').update(token).digest('hex');
+    const existing = this.db.prepare('SELECT tokenHash FROM sessions WHERE workspaceId=? AND deviceId=?').get(workspaceId, deviceId);
+    if (!existing) {
+      if ((this.db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE workspaceId=?').get(workspaceId)!.count as number) >= 100)
+        throw new APIError(429, 'This workspace has reached its device limit');
+      this.db.prepare('INSERT INTO sessions VALUES(?,?,?,?)').run(workspaceId, deviceId, tokenHash, Date.now());
+    }
+    return { token, serverId: workspaceId };
   }
   authenticateSession(token: string): string | undefined {
     return this.db.prepare('SELECT workspaceId FROM sessions WHERE tokenHash=?').get(createHash('sha256').update(token).digest('hex'))?.workspaceId as string | undefined;
@@ -178,9 +202,11 @@ export class Store {
     this.db.prepare('INSERT INTO threads(id,title,created,workspaceId,pinned) VALUES(?,?,?,?,?)').run(id, title, Date.now(), workspaceId, Number(pinned));
     return this.thread(workspaceId, id);
   }
-  updateThread(workspaceId: string, id: string, change: { title?: string; pinned?: boolean }) {
+  updateThread(workspaceId: string, id: string, change: { title?: string; expectedTitle?: string; pinned?: boolean }) {
     return this.transaction(() => {
       const previous = this.thread(workspaceId, id);
+      if (change.expectedTitle !== undefined && change.expectedTitle !== previous.title)
+        throw new APIError(409, 'Conversation title changed');
       const title = change.title ?? previous.title as string;
       const pinned = change.pinned === undefined ? previous.pinned as number : Number(change.pinned);
       if (title !== previous.title || pinned !== previous.pinned)

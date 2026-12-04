@@ -12,8 +12,7 @@ import XCTest
         remote.newChat()
         let id = try XCTUnwrap(remote.selectedID)
         let sessions = FakeBackendSessionStorage()
-        let store = ChatStore(direct: DirectChatStore(storageDirectory: directory.appendingPathComponent("direct"), readKey: { "" }),
-                              remote: remote, sessions: sessions, push: sessions.pushCoordinator())
+        let store = ChatStore(remote: remote, sessions: sessions, push: sessions.pushCoordinator())
         let host = NSHostingView(rootView: ChatView(store: store, id: id, drawerPresented: false,
                                                    openDrawer: {}, openModels: {}, newChat: {}, restored: {}))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),

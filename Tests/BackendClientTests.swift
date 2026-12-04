@@ -23,18 +23,7 @@ private final class StubURLProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
-private struct ReasoningCatalogTransport: DirectChatTransport {
-    let catalog: [RouterModel]?
-    func models() async throws -> [RouterModel] {
-        guard let catalog else { throw RouterError(message: "Catalog unavailable") }
-        return catalog
-    }
-    func stream(key: String, model: String, messages: [WireMessage], onMetadata: (@MainActor (ResponseMetadata) -> Void)?, onText: @MainActor (String) -> Void) async throws {
-        throw RouterError(message: "No generation expected")
-    }
-}
-
-@MainActor private final class StartupCatalogTransport: DirectChatTransport {
+@MainActor private final class StartupCatalogTransport {
     var requests = 0
     var failuresRemaining = 0
     let catalog = [RouterModel(id: "anthropic/claude-opus-5.5", name: "Claude Opus 5.5", reasoningEfforts: [.low, .high, .max])]
@@ -46,12 +35,48 @@ private struct ReasoningCatalogTransport: DirectChatTransport {
         }
         return catalog
     }
-    func stream(key: String, model: String, messages: [WireMessage], onMetadata: (@MainActor (ResponseMetadata) -> Void)?, onText: @MainActor (String) -> Void) async throws {
-        throw RouterError(message: "No generation expected")
-    }
 }
 
 @MainActor final class BackendClientTests: XCTestCase {
+    func testForbiddenSyncExplainsPrivateNetworkWithoutRepeatingTheAlert() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let credentials = try BackendCredentials(address: "https://example.test", token: String(repeating: "t", count: 32))
+        let store = try RemoteChatStore(client: BackendClient(credentials, session: session), directory: directory)
+        defer {
+            store.suspend()
+            session.invalidateAndCancel()
+            StubURLProtocol.handler = nil
+            try? FileManager.default.removeItem(at: directory)
+        }
+        StubURLProtocol.handler = { _ in (403, Data("Forbidden".utf8)) }
+        store.start()
+        await eventually { store.error != nil }
+        XCTAssertTrue(store.error?.contains("Tailscale") == true)
+        XCTAssertTrue(store.connectionStatus.contains("Access blocked"))
+        XCTAssertFalse(store.requiresAuthentication)
+
+        store.error = nil
+        await store.sync()
+        XCTAssertNil(store.error)
+        await store.retryPending()
+        XCTAssertTrue(store.error?.contains("Tailscale") == true)
+
+        let capabilities = try JSONSerialization.data(withJSONObject: ["serverId": UUID().pathID, "push": false, "backgroundJobs": true])
+        StubURLProtocol.handler = { request in
+            switch request.url!.path {
+            case "/v1/capabilities": return (200, capabilities)
+            case "/v1/settings/openrouter-key": return (200, Data("{\"configured\":true}".utf8))
+            default: return (200, Data("[]".utf8))
+            }
+        }
+        await store.sync()
+        XCTAssertEqual(store.connectionStatus, "Synced")
+        XCTAssertNil(store.error)
+    }
+
     func testActivationLoadsEffortsForSavedModelWithoutOpeningPicker() async throws {
         let (facade, remote, transport, directory, session) = try startupCatalogFixture()
         defer { facade.background(); session.invalidateAndCancel(); StubURLProtocol.handler = nil; try? FileManager.default.removeItem(at: directory) }
@@ -94,31 +119,36 @@ private struct ReasoningCatalogTransport: DirectChatTransport {
             }
         }
         let transport = StartupCatalogTransport()
-        let direct = DirectChatStore(storage: try ConversationDisk(directory: directory.appendingPathComponent("catalog")), readKey: { "" }, router: transport)
         let credentials = try BackendCredentials(address: "https://example.test", token: String(repeating: "t", count: 32))
         let remote = try RemoteChatStore(client: BackendClient(credentials, session: session), directory: directory.appendingPathComponent("remote"))
         remote.newChat(); let id = try XCTUnwrap(remote.selectedID)
         remote.update(id) { $0.model = "anthropic/claude-opus-5.5" }
         let sessions = FakeBackendSessionStorage()
-        let facade = ChatStore(direct: direct, remote: remote, sessions: sessions, push: sessions.pushCoordinator())
+        let facade = ChatStore(remote: remote, sessions: sessions, push: sessions.pushCoordinator(),
+                               fetchOpenRouterModels: { try await transport.models() })
         return (facade, remote, transport, directory, session)
     }
 
     func testCatalogFailurePreservesChoiceAndPreventsStaleSubmissionUntilDefaultIsChosen() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let direct = DirectChatStore(storage: try ConversationDisk(directory: directory.appendingPathComponent("catalog")), readKey: { "" }, router: ReasoningCatalogTransport(catalog: nil))
-        direct.models = [RouterModel(id: "model", name: "Model", reasoningEfforts: [.low, .high])]
+        var catalogAvailable = true
+        let catalog = [RouterModel(id: "model", name: "Model", reasoningEfforts: [.low, .high])]
         let credentials = try BackendCredentials(address: "https://example.test", token: String(repeating: "t", count: 32))
         let remote = try RemoteChatStore(client: BackendClient(credentials), directory: directory.appendingPathComponent("remote"))
         remote.supportsReasoningEffort = true
         remote.newChat(); let id = try XCTUnwrap(remote.selectedID)
         remote.update(id) { $0.model = "model" }
         let sessions = FakeBackendSessionStorage()
-        let facade = ChatStore(direct: direct, remote: remote, sessions: sessions, push: sessions.pushCoordinator())
+        let facade = ChatStore(remote: remote, sessions: sessions, push: sessions.pushCoordinator(), fetchOpenRouterModels: {
+            guard catalogAvailable else { throw RouterError(message: "Catalog unavailable") }
+            return catalog
+        })
+        await facade.loadModels()
         XCTAssertEqual(facade.reasoningEfforts(for: id), [.low, .high])
         facade.chooseReasoningEffort(.high, for: id)
         facade.setDraft(id, text: "Keep my prompt")
+        catalogAvailable = false
         await facade.loadModels()
         XCTAssertEqual(remote.chat(id)?.reasoningEffort, .high)
         XCTAssertTrue(facade.reasoningEfforts(for: id).isEmpty)
@@ -136,14 +166,14 @@ private struct ReasoningCatalogTransport: DirectChatTransport {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let catalog = [RouterModel(id: "model", name: "Model", reasoningEfforts: [.low])]
-        let direct = DirectChatStore(storage: try ConversationDisk(directory: directory.appendingPathComponent("catalog")), readKey: { "" }, router: ReasoningCatalogTransport(catalog: catalog))
         let credentials = try BackendCredentials(address: "https://example.test", token: String(repeating: "t", count: 32))
         let remote = try RemoteChatStore(client: BackendClient(credentials), directory: directory.appendingPathComponent("remote"))
         remote.newChat(); let id = try XCTUnwrap(remote.selectedID)
         remote.update(id) { $0.model = "model" }
         remote.update(id) { $0.reasoningEffort = .high }
         let sessions = FakeBackendSessionStorage()
-        let facade = ChatStore(direct: direct, remote: remote, sessions: sessions, push: sessions.pushCoordinator())
+        let facade = ChatStore(remote: remote, sessions: sessions, push: sessions.pushCoordinator(),
+                               fetchOpenRouterModels: { catalog })
         await facade.loadModels()
         XCTAssertNil(remote.chat(id)?.reasoningEffort)
         XCTAssertTrue(facade.reasoningEfforts(for: id).isEmpty)
@@ -519,8 +549,7 @@ private struct ReasoningCatalogTransport: DirectChatTransport {
         XCTAssertTrue(try XCTUnwrap(restored.chat(id)).isArchived); XCTAssertNil(restored.selectedID)
         restored.setDraft(id, text: "Must not change")
         let sessions = FakeBackendSessionStorage()
-        let direct = DirectChatStore(storage: try ConversationDisk(directory: directory.appendingPathComponent("direct")), readKey: { "" })
-        let facade = ChatStore(direct: direct, remote: restored, sessions: sessions, push: sessions.pushCoordinator())
+        let facade = ChatStore(remote: restored, sessions: sessions, push: sessions.pushCoordinator())
         facade.update(id, { $0.model = "Must not change" })
         XCTAssertEqual(restored.chat(id)?.model, "openrouter/auto"); XCTAssertEqual(restored.chat(id)?.draft, "Keep draft")
         restored.enqueue(id, text: "No send"); restored.resume(id); restored.stop(id)
@@ -828,6 +857,76 @@ private struct ReasoningCatalogTransport: DirectChatTransport {
         store.suspend()
     }
 
+    func testAutomaticTitleWaitsForAcceptedSendAndUsesServerTitleAsCondition() async throws {
+        try await verifyAutomaticTitle()
+    }
+
+    func testAutomaticTitleDoesNotOverwriteRenameFromAnotherDevice() async throws {
+        try await verifyAutomaticTitle(conflictingTitle: "Renamed on another device")
+    }
+
+    private func verifyAutomaticTitle(conflictingTitle: String? = nil) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let credentials = try BackendCredentials(address: "https://example.test", token: String(repeating: "t", count: 32))
+        let backend = OutboxBackend(supportsConditionalTitles: true)
+        let acknowledgement = ResponseGate()
+        let generation = TitleGenerationGate()
+        let generator = ConversationTitleGenerator { await generation.generate($0) }
+        let store = try RemoteChatStore(client: BackendClient(credentials, session: session), directory: directory,
+                                        titleGenerator: generator)
+        defer {
+            store.suspend()
+            acknowledgement.release()
+            generation.finish()
+            StubURLProtocol.handler = nil
+            StubURLProtocol.deferResponse = nil
+            session.invalidateAndCancel()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        StubURLProtocol.handler = { try backend.reply($0) }
+        StubURLProtocol.deferResponse = { request, finish in
+            if request.url?.path.hasSuffix("/messages") == true { acknowledgement.holdFirst(finish) }
+            else { finish() }
+        }
+        let prompt = "How do I grow tomatoes on a balcony with full afternoon sun and strong winds?"
+        let serverTitle = "How do I grow tomatoes on a balcony with full afternoon sun"
+        let generatedTitle = "Growing balcony tomatoes"
+        let outbox = directory.appendingPathComponent("outbox.data")
+        store.newChat()
+        let id = try XCTUnwrap(store.selectedID)
+        store.enqueue(id, text: prompt)
+        XCTAssertEqual(store.chat(id)?.title, String(prompt.prefix(60)))
+
+        store.start()
+        await eventually { acknowledgement.isHolding }
+        let pending = try JSONDecoder().decode([PendingSend].self, from: Data(contentsOf: outbox))
+        XCTAssertEqual(pending.map(\.prompt), [prompt])
+        XCTAssertEqual(backend.requestIDs.map { $0.lowercased() }, pending.map(\.id.pathID))
+        XCTAssertNil(generation.prompt)
+        acknowledgement.release()
+
+        await eventually { generation.prompt != nil && !store.isSyncing }
+        XCTAssertEqual(generation.prompt, prompt)
+        XCTAssertTrue(try JSONDecoder().decode([PendingSend].self, from: Data(contentsOf: outbox)).isEmpty)
+        XCTAssertEqual(store.chat(id)?.messages.last?.content, "Accepted \(prompt)")
+        XCTAssertTrue(backend.titlePatches.isEmpty)
+
+        if let conflictingTitle { backend.renameThread(id, title: conflictingTitle) }
+        generation.finish(with: "  Growing\n  balcony tomatoes  ")
+        await eventually { backend.titlePatches.count == 1 }
+        XCTAssertEqual(backend.titlePatches, [["title": generatedTitle, "expectedTitle": serverTitle]])
+        if let conflictingTitle {
+            await store.sync()
+            XCTAssertEqual(store.chat(id)?.title, conflictingTitle)
+        } else {
+            await eventually { store.chat(id)?.title == generatedTitle }
+        }
+        XCTAssertNil(store.error)
+    }
+
     func testCredentialsRequireTLSAndKeepSecretsOutOfTheURL() throws {
         let token = String(repeating: "a", count: 32)
         XCTAssertThrowsError(try BackendCredentials(address: "http://public.example", token: token))
@@ -956,10 +1055,8 @@ private struct ReasoningCatalogTransport: DirectChatTransport {
         let remote = try RemoteChatStore(client: client, directory: directory.appendingPathComponent("remote"))
         remote.newChat(); let remoteID = remote.selectedID!
         remote.setDraft(remoteID, text: "Remote draft stays cached")
-        let disk = try ConversationDisk(directory: directory.appendingPathComponent("direct"))
-        let direct = DirectChatStore(storage: disk, readKey: { "" })
         let connections = FakeBackendSessionStorage()
-        let store = ChatStore(direct: direct, remote: remote, sessions: connections, push: connections.pushCoordinator())
+        let store = ChatStore(remote: remote, sessions: connections, push: connections.pushCoordinator())
         StubURLProtocol.handler = { _ in throw URLError(.notConnectedToInternet) }
         var removedConnection = false
         await store.disconnect { removedConnection = true }
@@ -976,9 +1073,8 @@ private struct ReasoningCatalogTransport: DirectChatTransport {
         defer { try? FileManager.default.removeItem(at: directory) }
         let credentials = try BackendCredentials(address: "https://example.test", token: String(repeating: "t", count: 32))
         let remote = try RemoteChatStore(client: BackendClient(credentials), directory: directory.appendingPathComponent("remote"))
-        let direct = DirectChatStore(storage: try ConversationDisk(directory: directory.appendingPathComponent("direct")), readKey: { "" })
         let connections = FakeBackendSessionStorage()
-        let store = ChatStore(direct: direct, remote: remote, sessions: connections, push: connections.pushCoordinator())
+        let store = ChatStore(remote: remote, sessions: connections, push: connections.pushCoordinator())
         await store.disconnect { throw RouterError(message: "Test credential removal failed") }
         XCTAssertTrue(store.isRemote)
         XCTAssertTrue(store.error?.contains("Disconnect was not completed") == true)
@@ -1101,29 +1197,68 @@ private final class ResponseGate {
     }
 }
 
+@MainActor private final class TitleGenerationGate {
+    private let titles = AsyncStream.makeStream(of: String.self)
+    private(set) var prompt: String?
+
+    func generate(_ prompt: String) async -> String? {
+        self.prompt = prompt
+        var iterator = titles.stream.makeAsyncIterator()
+        return await iterator.next()
+    }
+
+    func finish(with title: String? = nil) {
+        if let title { titles.continuation.yield(title) }
+        titles.continuation.finish()
+    }
+}
+
 private final class OutboxBackend: @unchecked Sendable {
     private let lock = NSLock()
     private let serverID = UUID().pathID
+    private let supportsConditionalTitles: Bool
     private var threads: [String: [String: Any]] = [:]
     private var jobs: [String: [[String: Any]]] = [:]
     private var attempts: [(String, String)] = []
+    private var patches: [[String: String]] = []
     private var allowed = false
+
+    init(supportsConditionalTitles: Bool = false) {
+        self.supportsConditionalTitles = supportsConditionalTitles
+    }
+
     var allowRejected: Bool {
         get { lock.lock(); defer { lock.unlock() }; return allowed }
         set { lock.lock(); defer { lock.unlock() }; allowed = newValue }
     }
     var prompts: [String] { lock.lock(); defer { lock.unlock() }; return attempts.map(\.0) }
     var requestIDs: [String] { lock.lock(); defer { lock.unlock() }; return attempts.map(\.1) }
+    var titlePatches: [[String: String]] { lock.lock(); defer { lock.unlock() }; return patches }
+
+    func renameThread(_ id: UUID, title: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard var thread = threads[id.pathID] else { return }
+        thread["title"] = title
+        thread["revision"] = (thread["revision"] as? Int ?? 0) + 1
+        threads[id.pathID] = thread
+    }
+
     func reply(_ request: URLRequest) throws -> (Int, Data) {
         lock.lock(); defer { lock.unlock() }
         func data(_ value: Any) throws -> Data { try JSONSerialization.data(withJSONObject: value) }
         let path = request.url!.path
-        if path.hasSuffix("capabilities") { return (200, try data(["serverId": serverID, "push": false, "backgroundJobs": true])) }
+        if path.hasSuffix("capabilities") {
+            var capabilities: [String: Any] = ["serverId": serverID, "push": false, "backgroundJobs": true]
+            if supportsConditionalTitles { capabilities["conditionalConversationTitles"] = true }
+            return (200, try data(capabilities))
+        }
         if path.hasSuffix("openrouter-key") { return (200, try data(["configured": true])) }
         if path == "/v1/threads", request.httpMethod == "POST" {
             let body = try JSONSerialization.jsonObject(with: StubBackend.body(request)) as! [String: Any]
-            let id = body["id"] as! String
-            threads[id] = threads[id] ?? ["id": id, "title": "Test", "paused": 0, "created": 1, "revision": 1]
+            let id = (body["id"] as! String).lowercased()
+            let title = supportsConditionalTitles
+                ? (body["title"] as! String).trimmingCharacters(in: .whitespacesAndNewlines) : "Test"
+            threads[id] = threads[id] ?? ["id": id, "title": title, "paused": 0, "created": 1, "revision": 1]
             return (200, try data(threads[id]!))
         }
         if path.hasSuffix("messages") {
@@ -1138,7 +1273,18 @@ private final class OutboxBackend: @unchecked Sendable {
             return (200, try data(job))
         }
         if path == "/v1/threads" { return (200, try data(Array(threads.values))) }
-        if path.hasPrefix("/v1/threads/"), let id = path.components(separatedBy: "/").last, let thread = threads[id] {
+        if path.hasPrefix("/v1/threads/"), let id = path.components(separatedBy: "/").last, var thread = threads[id] {
+            if request.httpMethod == "PATCH" {
+                let patch = try JSONDecoder().decode([String: String].self, from: StubBackend.body(request))
+                patches.append(patch)
+                guard patch["expectedTitle"] == thread["title"] as? String else {
+                    return (409, try data(["error": "Conversation title changed"]))
+                }
+                thread["title"] = patch["title"]
+                thread["revision"] = (thread["revision"] as? Int ?? 0) + 1
+                threads[id] = thread
+                return (200, try data(thread))
+            }
             return (200, try data(thread.merging(["jobs": jobs[id] ?? []]) { _, new in new }))
         }
         return (404, try data(["error": "Unexpected route"]))

@@ -4,6 +4,11 @@ import CryptoKit
 
 @MainActor @Observable
 final class RemoteChatStore {
+    private struct AutomaticTitleRequest {
+        let jobID: UUID
+        let expectedTitle: String
+    }
+
     let client: BackendClient
     var conversations: [Conversation]
     var selectedID: UUID?
@@ -23,9 +28,12 @@ final class RemoteChatStore {
     private(set) var requiresAuthentication = false
     var connectionStatus = "Connecting…"
     private(set) var isSyncing = false
+    @ObservationIgnored private var lastSyncFailure: String?
     private var jobs: [UUID: BackendJob] = [:]
     @ObservationIgnored private var metadataTasks: [UUID: (id: UUID, task: Task<Void, Error>)] = [:]
     @ObservationIgnored private var metadataRevisions: [UUID: Int] = [:]
+    @ObservationIgnored private var automaticTitleRequests: [UUID: AutomaticTitleRequest] = [:]
+    @ObservationIgnored private let titleGenerator: ConversationTitleGenerator
     private var outbox: [PendingSend]
     @ObservationIgnored private let disk: ConversationDisk
     @ObservationIgnored private let outboxURL: URL
@@ -37,8 +45,10 @@ final class RemoteChatStore {
     @ObservationIgnored private var lifecycle = UUID()
     @ObservationIgnored private var draftSaves: [UUID: Task<Void, Never>] = [:]
 
-    init(client: BackendClient, directory: URL? = nil) throws {
+    init(client: BackendClient, directory: URL? = nil,
+         titleGenerator: ConversationTitleGenerator = .onDevice) throws {
         self.client = client
+        self.titleGenerator = titleGenerator
         let root = try directory ?? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
             .appendingPathComponent("OpenChat/Servers/\(Self.namespace(client.credentials.url, serverID: client.credentials.serverID))", isDirectory: true)
         let storage = try ConversationDisk(directory: root, recoverStreaming: false)
@@ -79,6 +89,7 @@ final class RemoteChatStore {
         if let trimmed, trimmed.isEmpty || trimmed.utf16.count > 200 {
             throw RouterError(message: "Use a conversation name between 1 and 200 characters.")
         }
+        if trimmed != nil { automaticTitleRequests[id] = nil }
         let previous = metadataTasks[id]?.task
         let requestID = UUID()
         let expectedLifecycle = lifecycle
@@ -99,7 +110,8 @@ final class RemoteChatStore {
         defer { if metadataTasks[id]?.id == requestID { metadataTasks[id] = nil } }
         try await task.value
     }
-    private func updateMetadata(_ id: UUID, title: String?, pinned: Bool?, expectedLifecycle: UUID) async throws {
+    private func updateMetadata(_ id: UUID, title: String?, pinned: Bool?, expectedLifecycle: UUID,
+                                expectedTitle: String? = nil) async throws {
         guard canMutate(id) else { throw RouterError(message: "Restore this conversation before editing it.") }
         guard var current = chat(id) else { throw RouterError(message: "This conversation is no longer available.") }
         if current.serverThread != true && outbox.contains(where: { $0.threadID == id && $0.sourceThreadID != nil }) {
@@ -115,10 +127,12 @@ final class RemoteChatStore {
         if current.serverThread != true { try await client.createThread(current, supportsMetadata: supportsConversationMetadata) }
         try Task.checkCancellation()
         guard lifecycle == expectedLifecycle else { throw CancellationError() }
-        struct Body: Encodable { let title: String?; let pinned: Bool? }
-        let confirmed: BackendThread = try await client.send("v1/threads/\(id.pathID)", method: "PATCH", body: Body(title: title, pinned: pinned))
+        struct Body: Encodable { let title: String?; let pinned: Bool?; let expectedTitle: String? }
+        let confirmed: BackendThread = try await client.send("v1/threads/\(id.pathID)", method: "PATCH",
+                                                            body: Body(title: title, pinned: pinned, expectedTitle: expectedTitle))
         try Task.checkCancellation()
         guard lifecycle == expectedLifecycle, confirmed.id == id, let latest = chat(id) else { throw CancellationError() }
+        if expectedTitle != nil && (automaticTitleRequests[id] == nil || !canMutate(id)) { return }
         guard confirmed.revision >= max(latest.serverRevision ?? 0, metadataRevisions[id] ?? 0) else { return }
         metadataRevisions[id] = max(metadataRevisions[id] ?? 0, confirmed.revision)
         update(id, {
@@ -161,16 +175,14 @@ final class RemoteChatStore {
         allowanceRequest = UUID()
         if keyAllowance == .loading { keyAllowance = .idle }
         foreground = false; lifecycle = UUID()
+        let pendingIDs = Set(outbox.map(\.id))
+        automaticTitleRequests = automaticTitleRequests.filter { pendingIDs.contains($0.value.jobID) }
         loop?.cancel(); loop = nil
         cancelStream()
         for task in draftSaves.values { task.cancel() }
         draftSaves.removeAll()
         for chat in conversations { persist(chat.id) }
         // This disconnects subscribers only. Never send /stop on background.
-    }
-    func invalidateKeyAllowance() {
-        allowanceRequest = UUID()
-        keyAllowance = .idle
     }
     func refreshKeyAllowance() async {
         let request = UUID()
@@ -228,13 +240,42 @@ final class RemoteChatStore {
         }
         let pending = PendingSend(threadID: id, prompt: text, model: chat.model, steer: steer, reasoningEffort: chat.reasoningEffort, images: images.isEmpty ? nil : images)
         do { try saveOutbox(outbox + [pending]) } catch { self.error = "Could not save your message. Your draft has been kept."; return }
+        let fallback = String(text.prefix(60))
+        if chat.title == Conversation.untitled, !text.isEmpty,
+           !chat.messages.contains(where: { $0.role == .user && !$0.content.isEmpty }) {
+            let expected = chat.serverThread == true ? chat.title : fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+            automaticTitleRequests[id] = AutomaticTitleRequest(jobID: pending.id, expectedTitle: expected)
+        }
         update(id) {
             if override == nil { $0.draft = ""; $0.draftImages = nil }
             $0.updated = Date()
-            if $0.title == "New conversation", !text.isEmpty { $0.title = String(text.prefix(60)) }
+            if $0.title == Conversation.untitled, !text.isEmpty { $0.title = fallback }
         }
         rebuild(id)
         Task { await sync() }
+    }
+
+    private func generateTitle(for job: BackendJob, thread: BackendThread?, supported: Bool) {
+        let id = job.threadId
+        let jobID = job.id
+        guard let request = automaticTitleRequests[id], request.jobID == jobID else { return }
+        guard supported, let thread, thread.id == id, thread.title == request.expectedTitle else {
+            automaticTitleRequests[id] = nil
+            return
+        }
+        let prompt = job.prompt
+        let fallback = String(job.prompt.prefix(60))
+        let expectedLifecycle = lifecycle
+        Task { [weak self, titleGenerator] in
+            let title = await titleGenerator.title(for: prompt)
+            guard let self, self.automaticTitleRequests[id]?.jobID == jobID else { return }
+            defer { self.automaticTitleRequests[id] = nil }
+            guard let title, title != request.expectedTitle, self.lifecycle == expectedLifecycle,
+                  self.canMutate(id), let current = self.chat(id), current.serverThread == true,
+                  current.title == fallback || current.title == request.expectedTitle else { return }
+            try? await self.updateMetadata(id, title: title, pinned: nil, expectedLifecycle: expectedLifecycle,
+                                           expectedTitle: request.expectedTitle)
+        }
     }
     func fork(_ id: UUID, messageID: UUID, text: String) {
         guard canMutate(id) else { return }
@@ -261,7 +302,7 @@ final class RemoteChatStore {
         rebuild(chat.id); select(chat.id)
         Task { await sync() }
     }
-    func sync() async {
+    func sync(reportRepeatedFailure: Bool = false) async {
         guard foreground, !isSyncing else { return }
         isSyncing = true
         let lifecycle = self.lifecycle
@@ -294,7 +335,12 @@ final class RemoteChatStore {
                 guard (pending.images ?? []).isEmpty || capabilities.imageInputs == true else {
                     throw BackendFailure(status: 409, message: "This server does not support image input yet. Your original send is kept until the server is updated, or restore its draft and remove the images.")
                 }
-                if pending.sourceThreadID == nil, let chat = chat(pending.threadID) { try await client.createThread(chat, supportsMetadata: supportsConversationMetadata) }
+                let thread: BackendThread?
+                if pending.sourceThreadID == nil, let chat = chat(pending.threadID) {
+                    thread = try await client.createThread(chat, supportsMetadata: supportsConversationMetadata)
+                } else {
+                    thread = nil
+                }
                 let accepted = try await client.submit(pending)
                 try checkLifecycle(lifecycle)
                 guard accepted.id == pending.id, accepted.threadId == pending.threadID, accepted.prompt == pending.prompt,
@@ -306,6 +352,7 @@ final class RemoteChatStore {
                 rebuild(accepted.threadId)
                 // The outbox remains durable until a matching server acknowledgement.
                 try saveOutbox(outbox.filter { $0.id != pending.id })
+                generateTitle(for: accepted, thread: thread, supported: capabilities.conditionalConversationTitles == true)
               } catch let failure as BackendFailure where (400..<500).contains(failure.status) && failure.status != 401 && failure.status != 408 && failure.status != 429 {
                 var saved = outbox
                 if let index = saved.firstIndex(where: { $0.id == pending.id }) { saved[index].lastError = failure.localizedDescription }
@@ -366,23 +413,39 @@ final class RemoteChatStore {
             if selectedID == nil { select(conversations.first(where: { !$0.isArchived })?.id) }
             conversations.sort { $0.updated > $1.updated }
             connectionStatus = outbox.isEmpty ? "Synced" : "A send needs attention · sync to retry"
+            clearSyncFailure()
             ensureStream()
             NotificationCenter.default.post(name: .backendDidSync, object: nil)
         } catch is CancellationError { }
         catch {
-            if let failure = error as? BackendFailure, failure.status == 401 {
+            guard !Task.isCancelled, self.lifecycle == lifecycle else { return }
+            let failure = error as? BackendFailure
+            if failure?.status == 401 {
                 requireAuthentication()
                 return
             }
-            if !Task.isCancelled { connectionStatus = outbox.isEmpty ? "Offline · showing saved chats" : "Send awaiting confirmation · retry with the same ID" }
-            // Surface actionable server errors; network reconnects remain quiet.
-            if let failure = error as? BackendFailure { self.error = failure.localizedDescription }
+            if !outbox.isEmpty {
+                connectionStatus = "Send awaiting confirmation · retry with the same ID"
+            } else if failure?.status == 403 {
+                connectionStatus = "Access blocked · showing saved chats"
+            } else {
+                connectionStatus = "Offline · showing saved chats"
+            }
+            if let failure, reportRepeatedFailure || failure.message != lastSyncFailure {
+                lastSyncFailure = failure.message
+                self.error = failure.message
+            }
         }
     }
+    private func clearSyncFailure() {
+        if error == lastSyncFailure { error = nil }
+        lastSyncFailure = nil
+    }
     func requireAuthentication() {
+        clearSyncFailure()
         requiresAuthentication = true
         suspend()
-        connectionStatus = "Reconnect with your OpenRouter key"
+        connectionStatus = "Reconnect to your Neon server"
     }
     private func checkLifecycle(_ expected: UUID) throws {
         try Task.checkCancellation()
@@ -513,7 +576,7 @@ final class RemoteChatStore {
             for index in saved.indices where chat(saved[index].threadID)?.isArchived != true && !archiveMutations.contains(saved[index].threadID) { saved[index].lastError = nil }
             try saveOutbox(saved)
             for id in Set(saved.map(\.threadID)) where canMutate(id) { rebuild(id) }
-            await sync()
+            await sync(reportRepeatedFailure: true)
         } catch { self.error = error.localizedDescription }
     }
     func removeQueued(_ id: UUID, messageID: UUID) {
@@ -529,6 +592,7 @@ final class RemoteChatStore {
                 try disk.save(chat)
                 update(id, { $0.draft = chat.draft; $0.draftImages = chat.draftImages }, save: false)
                 try saveOutbox(outbox.filter { $0.id != pending.id })
+                if automaticTitleRequests[id]?.jobID == pending.id { automaticTitleRequests[id] = nil }
                 rebuild(id)
             } catch { self.error = error.localizedDescription }
             return
@@ -542,6 +606,7 @@ final class RemoteChatStore {
         guard let current = chat(id), !current.isArchived, !archiveMutations.contains(id), metadataTasks[id] == nil else { return }
         // Unconfirmed sends must be reconciled before archiving; never drop them.
         guard !outbox.contains(where: { $0.threadID == id || $0.sourceThreadID == id }) else { error = "Confirm pending sends before archiving this conversation."; return }
+        automaticTitleRequests[id] = nil
         archiveMutations.insert(id); archiveEpochs[id] = UUID()
         if selectedID == id { cancelStream() }
         let expectedLifecycle = lifecycle
@@ -590,6 +655,7 @@ final class RemoteChatStore {
         conversations.removeAll { $0.id == id }
         jobs = jobs.filter { $0.value.threadId != id }
         metadataRevisions[id] = nil
+        automaticTitleRequests[id] = nil
         if selectedID == id { select(conversations.first(where: { !$0.isArchived })?.id) }
     }
     func canMutate(_ id: UUID) -> Bool {

@@ -38,7 +38,7 @@ private final class OllamaURLProtocol: URLProtocol {
     }
     var calls: [Call] = []
     func models() async throws -> [RouterModel] { [RouterModel(id: "ollama://test:latest", name: "test:latest")] }
-    func stream(key: String, model: String, messages: [WireMessage], onMetadata: (@MainActor (ResponseMetadata) -> Void)?, onText: @MainActor (String) -> Void) async throws {
+    func stream(model: String, messages: [WireMessage], onMetadata: (@MainActor (ResponseMetadata) -> Void)?, onText: @MainActor (String) -> Void) async throws {
         await onText("Partial ")
         let text = try await withCheckedThrowingContinuation { continuation in
             calls.append(Call(model: model, messages: messages, continuation: continuation))
@@ -48,13 +48,25 @@ private final class OllamaURLProtocol: URLProtocol {
     }
 }
 
-@MainActor private final class BlockedCatalogTransport: DirectChatTransport {
+@MainActor private final class BlockedCatalogTransport {
     var pending: CheckedContinuation<[RouterModel], Error>?
     func models() async throws -> [RouterModel] {
         try await withCheckedThrowingContinuation { pending = $0 }
     }
-    func stream(key: String, model: String, messages: [WireMessage], onMetadata: (@MainActor (ResponseMetadata) -> Void)?, onText: @MainActor (String) -> Void) async throws {
-        throw RouterError(message: "No generation in catalog test")
+}
+
+@MainActor private final class BlockedTitleGenerator {
+    var prompt: String?
+    var continuation: CheckedContinuation<String?, Never>?
+
+    func generate(_ prompt: String) async -> String? {
+        self.prompt = prompt
+        return await withCheckedContinuation { continuation = $0 }
+    }
+
+    func finish(_ title: String?) {
+        continuation?.resume(returning: title)
+        continuation = nil
     }
 }
 
@@ -79,10 +91,31 @@ private final class OllamaURLProtocol: URLProtocol {
         }
         XCTFail("Expected local chat state")
     }
-    private func local(_ transport: any DirectChatTransport = Ollama()) throws -> DirectChatStore {
+    private func local(_ transport: any DirectChatTransport = Ollama(),
+                       titleGenerator: ConversationTitleGenerator = .init { _ in nil }) throws -> DirectChatStore {
         DirectChatStore(storage: try ConversationDisk(directory: directory.appendingPathComponent("ollama")),
-                        readKey: { XCTFail("Ollama must not read Keychain"); return "" },
-                        router: transport, requiresKey: false, defaultModel: "")
+                        transport: transport, titleGenerator: titleGenerator)
+    }
+    func testFirstOllamaSendRunsBeforeTitleAndPersistsGeneratedTitle() async throws {
+        let transport = ControlledChatTransport()
+        let generator = BlockedTitleGenerator()
+        let store = try local(transport, titleGenerator: .init { await generator.generate($0) })
+        defer { generator.finish(nil) }
+        let id = try XCTUnwrap(store.selectedID)
+        let prompt = "How do I grow herbs indoors during the winter?"
+        store.update(id) { $0.model = "ollama://test:latest" }
+        store.send(id, text: prompt)
+        await eventually { transport.calls.count == 1 && generator.continuation != nil }
+        XCTAssertEqual(generator.prompt, prompt)
+        XCTAssertEqual(store.chat(id)?.title, prompt)
+        XCTAssertEqual(transport.calls.first?.messages.map(\.content), [prompt])
+        transport.calls.first?.continuation.resume(returning: "Try basil.")
+        await eventually { store.active.isEmpty }
+        generator.finish("  Growing herbs\nindoors  ")
+        await eventually { store.chat(id)?.title == "Growing herbs indoors" }
+        let reloaded = try local()
+        XCTAssertEqual(reloaded.chat(id)?.title, "Growing herbs indoors")
+        XCTAssertEqual(reloaded.chat(id)?.messages.last?.content, "Partial Try basil.")
     }
     func testCatalogNamesAreQualifiedAndCannotCollideWithOpenRouterIDs() async throws {
         OllamaURLProtocol.respond = { request in
@@ -111,7 +144,7 @@ private final class OllamaURLProtocol: URLProtocol {
         }
         var text = ""
         var metadata: ResponseMetadata?
-        try await Ollama(session: session).stream(key: "", model: "ollama://test:latest", messages: [WireMessage(role: "user", content: "Hello")], onMetadata: { metadata = $0 }) { text += $0 }
+        try await Ollama(session: session).stream(model: "ollama://test:latest", messages: [WireMessage(role: "user", content: "Hello")], onMetadata: { metadata = $0 }) { text += $0 }
         XCTAssertEqual(text, "Hello 🌍!")
         XCTAssertEqual(metadata?.inputTokens, 4)
         XCTAssertEqual(metadata?.outputTokens, 7)
@@ -124,7 +157,7 @@ private final class OllamaURLProtocol: URLProtocol {
             }
             var text = ""
             do {
-                try await Ollama(session: session).stream(key: "", model: "test", messages: []) { text += $0 }
+                try await Ollama(session: session).stream(model: "test", messages: []) { text += $0 }
                 XCTFail("Incomplete or invalid stream must fail")
             } catch {
                 XCTAssertEqual(text, "Partial")
@@ -135,14 +168,14 @@ private final class OllamaURLProtocol: URLProtocol {
     func testHTTPFailureDoesNotEchoResponseBody() async throws {
         OllamaURLProtocol.respond = { _ in (404, [Data("private model prompt".utf8)], true) }
         do {
-            try await Ollama(session: session).stream(key: "", model: "test", messages: []) { _ in XCTFail("No text expected") }
+            try await Ollama(session: session).stream(model: "test", messages: []) { _ in XCTFail("No text expected") }
             XCTFail("HTTP failure must fail")
         } catch { XCTAssertFalse(error.localizedDescription.contains("private model prompt")) }
     }
     func testCancelDoesNotTreatPartialAsCompleted() async throws {
         OllamaURLProtocol.respond = { _ in (200, [Data("{\"message\":{\"content\":\"Partial\"},\"done\":false}\n".utf8)], false) }
         var text = ""
-        let task = Task { try await Ollama(session: session).stream(key: "", model: "test", messages: []) { text += $0 } }
+        let task = Task { try await Ollama(session: session).stream(model: "test", messages: []) { text += $0 } }
         await eventually { text == "Partial" }
         task.cancel()
         do { try await task.value; XCTFail("Cancelled stream must fail") } catch {}
@@ -222,8 +255,7 @@ private final class OllamaURLProtocol: URLProtocol {
         remote.setDraft(remoteID, text: "Backend draft")
         let outbox = try Data(contentsOf: remoteRoot.appendingPathComponent("outbox.data"))
         let local = try local()
-        let direct = DirectChatStore(storage: try ConversationDisk(directory: directory.appendingPathComponent("legacy")), readKey: { "" })
-        let facade = ChatStore(direct: direct, remote: remote, sessions: storage, push: storage.pushCoordinator(), ollama: local)
+        let facade = ChatStore(remote: remote, sessions: storage, push: storage.pushCoordinator(), ollama: local)
         facade.chooseModel("ollama://test:latest", for: remoteID)
         let localID = try XCTUnwrap(facade.selectedID)
         XCTAssertNotEqual(localID, remoteID)
@@ -246,21 +278,20 @@ private final class OllamaURLProtocol: URLProtocol {
         XCTAssertEqual(try Data(contentsOf: remoteRoot.appendingPathComponent("outbox.data")), outbox)
         XCTAssertEqual(storage.clears, 0)
     }
-    func testLocalEntryBypassesKeySetupAndRetainsPreference() throws {
+    func testLocalEntryBypassesServerPairingAndRetainsPreference() throws {
         let suite = "Neon.OllamaTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let storage = FakeBackendSessionStorage()
         let local = try local()
-        let direct = DirectChatStore(storage: try ConversationDisk(directory: directory.appendingPathComponent("legacy")), readKey: { "" })
-        let facade = ChatStore(direct: direct, sessions: storage, push: storage.pushCoordinator(), ollama: local, preferences: defaults)
+        let facade = ChatStore(sessions: storage, push: storage.pushCoordinator(), ollama: local, preferences: defaults)
         XCTAssertTrue(facade.needsBackendConnection)
         facade.useOllama()
         XCTAssertFalse(facade.needsBackendConnection)
         XCTAssertTrue(facade.isLocalConversation)
         let id = try XCTUnwrap(facade.selectedID)
         facade.setDraft(id, text: "Local only"); facade.background()
-        let restored = ChatStore(direct: direct, sessions: storage, push: storage.pushCoordinator(), ollama: try self.local(), preferences: defaults)
+        let restored = ChatStore(sessions: storage, push: storage.pushCoordinator(), ollama: try self.local(), preferences: defaults)
         XCTAssertFalse(restored.needsBackendConnection)
         XCTAssertEqual(restored.chat(id)?.draft, "Local only")
         XCTAssertEqual(storage.saves, 0)
@@ -272,15 +303,14 @@ private final class OllamaURLProtocol: URLProtocol {
         credentials.serverID = UUID()
         let remote = try RemoteChatStore(client: BackendClient(credentials, session: session),
                                          directory: directory.appendingPathComponent("remote"))
-        let direct = DirectChatStore(storage: try ConversationDisk(directory: directory.appendingPathComponent("legacy")), readKey: { "" })
-        let facade = ChatStore(direct: direct, sessions: storage, push: storage.pushCoordinator(), ollama: try local(),
-                               makeRemote: { _ in remote }, createSession: { _, _ in credentials })
+        let facade = ChatStore(sessions: storage, push: storage.pushCoordinator(), ollama: try local(),
+                               makeRemote: { _ in remote }, createSession: { _, _, _ in credentials })
         facade.useOllama()
         let localID = try XCTUnwrap(facade.selectedID)
         facade.chooseModel("ollama://test:latest", for: localID)
         facade.setDraft(localID, text: "Local draft")
 
-        let connected = await facade.saveProviderKey("synthetic-openrouter-key")
+        let connected = await facade.connect(to: NeonBackend.address, accessToken: "synthetic-access-token")
         XCTAssertTrue(connected)
         XCTAssertFalse(facade.isLocalConversation)
         if facade.selectedID == nil { facade.newChat() }
@@ -301,9 +331,8 @@ private final class OllamaURLProtocol: URLProtocol {
         var credentials = try BackendCredentials(address: NeonBackend.address, token: String(repeating: "synthetic", count: 5))
         credentials.serverID = serverID
         let remote = try RemoteChatStore(client: BackendClient(credentials, session: session), directory: directory.appendingPathComponent("notification-remote"))
-        let direct = DirectChatStore(storage: try ConversationDisk(directory: directory.appendingPathComponent("legacy")), readKey: { "" })
         let storage = FakeBackendSessionStorage()
-        let facade = ChatStore(direct: direct, remote: remote, sessions: storage, push: push, ollama: try local())
+        let facade = ChatStore(remote: remote, sessions: storage, push: push, ollama: try local())
         facade.useOllama()
         XCTAssertTrue(facade.isLocalConversation)
         let jobObject = try JSONSerialization.jsonObject(with: JSONEncoder().encode(job))
@@ -329,8 +358,8 @@ private final class OllamaURLProtocol: URLProtocol {
     func testLocalDiscoveryDoesNotWaitForOpenRouterAndCatalogIDsStayDistinct() async throws {
         let storage = FakeBackendSessionStorage()
         let slow = BlockedCatalogTransport()
-        let direct = DirectChatStore(storage: try ConversationDisk(directory: directory.appendingPathComponent("catalog")), readKey: { "" }, router: slow)
-        let facade = ChatStore(direct: direct, sessions: storage, push: storage.pushCoordinator(), ollama: try local(ControlledChatTransport()))
+        let facade = ChatStore(sessions: storage, push: storage.pushCoordinator(), ollama: try local(ControlledChatTransport()),
+                               fetchOpenRouterModels: { try await slow.models() })
         let load = Task { await facade.loadModels() }
         await eventually { slow.pending != nil && facade.models.contains { $0.id == "ollama://test:latest" } }
         XCTAssertEqual(facade.models.count, 1)

@@ -2,7 +2,7 @@
 
 Fastify + TypeScript on Node.js 24, using its built-in SQLite database. A backend with private workspaces for the native Neon client. Generation runs independently of HTTP subscribers, so closing the client does not cancel paid requests. No Redis, Firebase, or separate database service is required.
 
-Run your own Neon backend and connect the native client with your OpenRouter key. The same key opens the same private chats on another device; different keys have separate histories and provider credentials. The native app retains its durable outbox, conversation sync, stream recovery, and notification navigation; see [the app README](../README.md).
+Run your own Neon backend with `OPENROUTER_API_KEY` in its runtime environment. Connect the native client using the backend URL and Neon server access token. The native app retains its durable outbox, conversation sync, stream recovery, and notification navigation. [App setup](../README.md)
 
 ## Run locally
 
@@ -12,7 +12,7 @@ npm ci
 cp .env.example .env
 ```
 
-Generate two independent secrets with the command below. Put one in `API_TOKEN` and the other in `ENCRYPTION_KEY` in your local `.env` (never commit it):
+Generate two independent secrets with the command below. Put one in `API_TOKEN` and the other in `ENCRYPTION_KEY` in your local `.env`. Set `OPENROUTER_API_KEY` in the same protected file or inject it through your deployment's secret manager. Keep `.env` out of Git.
 
 ```sh
 node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
@@ -25,19 +25,19 @@ npm run build
 npm start
 ```
 
-For development, `npm run dev`. The default listener is `127.0.0.1:8080`. Remote clients require HTTPS. `/health` and `POST /v1/sessions` are public; other routes require `Authorization: Bearer <Neon session token>`. The server resolves the private workspace from that credential. Requests for another workspace’s resources return 404 without changing them.
+For development, use `npm run dev`. The default listener is `127.0.0.1:8080`. Remote clients require HTTPS. `/health` is public. Backend routes require bearer authentication. The server resolves the workspace from that credential and returns 404 for resources in another workspace.
 
-`API_TOKEN` remains a compatibility credential for the original owner’s workspace. Keep it on the server and in existing authorized clients; never bundle it in the app or distribute it to other users.
+### Connect a device
 
-### Key-only setup
+Enter `API_TOKEN` as the Neon server access token to pair a device. The app sends it as a bearer credential to `POST /v1/device-sessions` with the installation UUID and saves the returned device session in Keychain. The pairing token is also the owner credential, so share it only with devices you administer. Existing device sessions continue to authenticate to their original workspace.
 
-A new installation sends its OpenRouter key and a persistent installation UUID to `POST /v1/sessions`. The server validates the key using OpenRouter’s read-only `GET /api/v1/key` endpoint, finds or creates its private workspace, and returns an opaque Neon session token and `serverId`. No model generation occurs during setup. Validation uses bounded timeouts, request limits, and concurrent-validation limits; unavailable validation returns a retryable error instead of creating a workspace.
+An uncertain pairing response can be retried with the same `deviceId`. Sessions have no scheduled expiry, and SQLite stores only their hashes. The response includes `serverId`, the stable workspace ID. The native app sends it in `X-OpenChat-Server-ID`. A mismatch returns 409 before mutations. The app keeps its history cache, durable outbox, streams, and notification routing scoped to that workspace and server URL.
 
-Save the returned credential in Keychain. On an uncertain response, retry the same key and `deviceId`; the result reuses the same session rather than allocating more sessions. Sessions have no scheduled expiry. Only session hashes are stored in SQLite; provider-key lookup uses a separate keyed fingerprint. The OpenRouter key itself remains encrypted and is never returned.
+### Upgrade an existing backend
 
-`serverId` is the stable identity of the authenticated workspace on this backend. Native clients retain it in `X-OpenChat-Server-ID`; a mismatch returns 409 before mutations. Existing clients retain their original identity. New private workspaces receive different identities, keeping on-device caches, durable outboxes, streams, and notification navigation separate even at the same endpoint.
+For the first start with `OPENROUTER_API_KEY`, use the key already associated with the workspace you want to keep pairing devices to. The server matches it to that workspace and saves the workspace ID. If there is no match, pairing uses the original owner workspace. Change the environment key and restart after this initial start to rotate it while preserving that workspace’s sessions and history. The injected key stays in process memory. The managed workspace remains accessible for history if the environment key is removed, and generation requires restoring the key on the server.
 
-People who share an OpenRouter key share its workspace. Replacing that key through an authenticated `PUT /v1/settings/openrouter-key` retains the workspace, sessions, and history, and removes the previous key’s discovery mapping. A replacement already linked to another workspace returns 409 instead of merging histories. A provider-rejected replacement returns 422 and leaves the existing connection and key unchanged; on this authenticated route, 401 means the Neon credential is invalid. Public session enrollment uses 401 for an invalid OpenRouter key, 400 for malformed input, 429 for limits, and 503 when validation is unavailable. Removing the key disables new generation and key-based discovery without erasing history or invalidating existing sessions. A person who loses every session credential and the current key has no automatic history-recovery mechanism.
+Older installations that have never configured an environment key retain public key-based enrollment and authenticated key updates for compatibility. These endpoints return 409 after the backend switches to server-managed configuration. Existing sessions and their workspace identities carry over. Update the backend before pairing a new device with the new app.
 
 ## API
 
@@ -46,14 +46,15 @@ JSON request/response bodies use camelCase. Use client-generated UUIDs for conve
 | Method | Path | Body / result |
 | --- | --- | --- |
 | GET | `/health` | Public liveness check |
-| POST | `/v1/sessions` | Public `{ "key": "sk-or-…", "deviceId": "UUID" }`; returns `{ "token": "opaque Neon credential", "serverId": "UUID" }` |
-| GET | `/v1/capabilities` | Workspace-scoped `serverId`, backend features, `multiUser: true`, `conversationMetadata: true`, `archiveBrowsing: true`, `conversationDeletion: true`, `reasoningEffort: true`, `imageInputs: true`, and whether push is configured |
+| POST | `/v1/device-sessions` | Owner `API_TOKEN` bearer credential and `{ "deviceId": "UUID" }` request a `{ "token": "opaque Neon credential", "serverId": "UUID" }` device session |
+| POST | `/v1/sessions` | Legacy key-based enrollment. Returns 409 once a server-managed key has been configured. |
+| GET | `/v1/capabilities` | Workspace-scoped `serverId`, backend features, `multiUser: true`, `conversationMetadata: true`, `conditionalConversationTitles: true`, `archiveBrowsing: true`, `conversationDeletion: true`, `reasoningEffort: true`, `imageInputs: true`, and whether push is configured |
 | GET | `/v1/settings/openrouter-key` | Returns only `{ "configured": true/false }`, never the key |
 | GET | `/v1/settings/openrouter-allowance` | Returns `{ "configured": boolean, "limit": number/null, "remaining": number/null }` for the authenticated workspace’s key |
-| PUT | `/v1/settings/openrouter-key` | Replace this workspace’s key with `{ "key": "sk-or-…" }`; empty removes it; preserves history and never returns the key |
+| PUT | `/v1/settings/openrouter-key` | Legacy authenticated key update. Returns 409 once a server-managed key has been configured. |
 | GET | `/v1/threads` | Active conversations by default; `?archived=true` returns archived-only in the authenticated workspace |
 | POST | `/v1/threads` | `{ "id": "UUID", "title": "New chat", "pinned": false }`; pin is optional and creation is idempotent by ID |
-| PATCH | `/v1/threads/:id` | `{ "title": "Renamed chat", "pinned": true }`; either field or both |
+| PATCH | `/v1/threads/:id` | `{ "title": "Renamed chat", "pinned": true }` accepts either field or both. With `title`, optionally include `expectedTitle` for a conditional rename. |
 | GET | `/v1/threads/:id` | Canonical snapshot with jobs; `?includeArchived=true` permits read-only archived snapshots, otherwise archived returns 410 |
 | POST | `/v1/threads/:id/messages` | `{ "id": "UUID", "prompt": "Hello", "model": "openrouter/auto", "steer": false, "reasoningEffort": "high" }`; effort is optional; returns job, HTTP 202 |
 | POST | `/v1/threads/:id/stop` | Optional `{ "expectedJobId": "UUID" }`; conflict if another response is now running |
@@ -74,6 +75,12 @@ responses use integer `pinned: 0/1`. Metadata updates require the owning workspa
 reject archived conversations, and increment revision once only when a value
 changes. Existing-ID create retries never overwrite metadata. See the scoped
 [OpenAPI description](openapi.json).
+
+Clients can send `expectedTitle` with `title` when capabilities advertise
+`conditionalConversationTitles: true`. Send the previous server title exactly as
+returned, including case and whitespace. `expectedTitle` must contain 1 to 200
+UTF-16 code units. If the stored title differs, the server returns 409 and leaves
+the title, pin and revision unchanged.
 
 Archive browsing and restore query flags accept only `true` or `false`; malformed or repeated values
 are rejected. Restore retains title, pin, pause state, job IDs, committed text and
@@ -196,7 +203,7 @@ An accepted message is committed before HTTP 202. Retrying its ID with the same 
 
 Response text is committed at 100 ms intervals and on completion/explicit stop. An abrupt kill may lose the latest uncommitted interval. On restart, running jobs become stopped and their threads pause; the backend never automatically repeats a possibly billed provider call. Accepted jobs that were still queued may run after restart if their thread was not interrupted or paused. There is no way to recover an original provider stream after a server crash.
 
-The OpenRouter key is encrypted with AES-256-GCM before storage. `ENCRYPTION_KEY` must remain separate from database backups; losing it makes the saved provider key unreadable. Encryption at rest does not protect against a compromised running server. Conversation text is stored unencrypted locally and sent to OpenRouter/providers for generation. Request bodies, authorization headers, keys, and provider error bodies are not logged. The startup entry point creates data files with owner-only permissions. Back up SQLite using its online backup API or stop the process before copying; copying only the main `.sqlite` file while WAL is active can omit committed data. Keep backups of the encryption key separately. Workspace ownership scopes conversations, jobs, keys, device registrations, and notification delivery. The server operator still controls the database and running service; workspace isolation does not conceal data from that operator.
+The server reads its managed OpenRouter key from the runtime environment. Legacy keys in SQLite are encrypted with AES-256-GCM. Keep `ENCRYPTION_KEY` separate from database backups because it protects legacy keys and is required to derive stable device sessions. Conversation text is stored unencrypted locally and sent to OpenRouter and its providers for generation. Request bodies, authorization headers, keys, and provider error bodies are not logged. The startup entry point creates data files with owner-only permissions. Use SQLite's online backup API or stop the process before copying the database to include all committed data. Workspace ownership scopes conversations, jobs, keys, device registrations, and notification delivery. The server operator controls the database and running service.
 
 ## Push notifications
 
@@ -251,5 +258,5 @@ Build the included Dockerfile or run the Node service directly. Keep the databas
 on a persistent volume and expose the service through an HTTPS reverse proxy.
 Set `TRUSTED_PROXY_IPS` only to addresses of proxies you control, and configure
 those proxies to replace the incoming `X-Neon-Client-IP` header with the client
-address. Keep `API_TOKEN` and `ENCRYPTION_KEY` private and back up the database
+address. Keep `API_TOKEN`, `ENCRYPTION_KEY`, and `OPENROUTER_API_KEY` private and back up the database
 and encryption key separately.

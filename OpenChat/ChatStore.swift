@@ -6,15 +6,16 @@ import UniformTypeIdentifiers
 @MainActor @Observable
 final class ChatStore {
     enum Bootstrap: Equatable {
-        case needsKey
+        case needsConnection
         case connecting
         case failed(String)
     }
     private let sessions: BackendSessionStorage
-    private let createSession: (String, UUID) async throws -> BackendCredentials
+    private let createSession: (URL, String, UUID) async throws -> BackendCredentials
     private let makeRemote: (BackendCredentials) throws -> RemoteChatStore
     private let push: PushCoordinator
-    private let direct: DirectChatStore
+    private let fetchOpenRouterModels: () async throws -> [RouterModel]
+    private var openRouterModels: [RouterModel] = []
     private let ollama: DirectChatStore?
     private let preferences: UserDefaults?
     private var localAccess = false
@@ -31,13 +32,13 @@ final class ChatStore {
     private var foreground = false
     @ObservationIgnored private var startupCatalogLoad: Task<Void, Never>?
     private var sessionCreation: Task<BackendCredentials, Error>?
-    private(set) var bootstrap: Bootstrap? = .needsKey
+    private(set) var bootstrap: Bootstrap? = .needsConnection
     var authenticationRequired: Bool { remote?.requiresAuthentication == true }
     var needsBackendConnection: Bool { !localAccess && openRouterNeedsConnection }
     var isConnecting: Bool { sessionCreation != nil }
     var isRemote: Bool { remote != nil }
-    var serverAddress: String { NeonBackend.address }
-    var connectionStatus: String { localSelected ? "Ollama · On this Mac" : remote?.connectionStatus ?? "Add your OpenRouter API key" }
+    private(set) var serverAddress = NeonBackend.address
+    var connectionStatus: String { localSelected ? "Ollama · On this Mac" : remote?.connectionStatus ?? "Connect to your Neon server" }
     var isSyncing: Bool { remote?.isSyncing ?? false }
     var conversations: [Conversation] { ((remote?.conversations ?? []) + (localAccess ? ollama?.conversations ?? [] : [])).filter { !$0.isArchived } }
     var archivedConversations: [Conversation] { ((remote?.conversations ?? []) + (localAccess ? ollama?.conversations ?? [] : [])).filter(\.isArchived) }
@@ -53,14 +54,14 @@ final class ChatStore {
         }
     }
     var active: [UUID: UUID] { (remote?.active ?? [:]).merging(ollama?.active ?? [:]) { first, _ in first } }
-    var models: [RouterModel] { direct.models + (ollama?.models ?? []) }
+    var models: [RouterModel] { openRouterModels + (ollama?.models ?? []) }
     func reasoningEfforts(for id: UUID) -> [ReasoningEffort] {
         guard remote?.supportsReasoningEffort == true else { return [] }
         return catalogReasoningEfforts(for: id)
     }
     private func catalogReasoningEfforts(for id: UUID) -> [ReasoningEffort] {
         guard let chat = chat(id), localStore(id) == nil, openRouterCatalogError == nil else { return [] }
-        return direct.models.first { $0.id == chat.model }?.reasoningEfforts ?? []
+        return openRouterModels.first { $0.id == chat.model }?.reasoningEfforts ?? []
     }
     func chooseReasoningEffort(_ effort: ReasoningEffort?, for id: UUID) {
         guard effort == nil || reasoningEfforts(for: id).contains(effort!) else { return }
@@ -84,27 +85,27 @@ final class ChatStore {
         set { ownError = newValue; if newValue == nil { remote?.error = nil; ollama?.error = nil } }
     }
     init() {
-        direct = DirectChatStore(readKey: { "" })
+        fetchOpenRouterModels = OpenRouterCatalog().models
         preferences = .standard
         #if os(macOS)
-        ollama = DirectChatStore(storageDirectory: URL.applicationSupportDirectory.appendingPathComponent("OpenChat/Ollama", isDirectory: true),
-                                 readKey: { "" }, router: Ollama(), requiresKey: false, defaultModel: "")
+        ollama = DirectChatStore()
         localAccess = UserDefaults.standard.bool(forKey: "ollama-enabled")
         #else
         ollama = nil
         #endif
         sessions = SystemBackendSessionStorage()
         let client = BackendSessionClient()
-        createSession = { try await client.create(key: $0, deviceID: $1) }
+        createSession = { try await client.create(endpoint: $0, accessToken: $1, deviceID: $2) }
         makeRemote = { try RemoteChatStore(client: BackendClient($0)) }
         push = .shared
         restoreConnection()
         localSelected = localAccess && remote == nil
     }
-    init(direct: DirectChatStore, remote: RemoteChatStore? = nil, sessions: BackendSessionStorage,
+    init(remote: RemoteChatStore? = nil, sessions: BackendSessionStorage,
          push: PushCoordinator, ollama: DirectChatStore? = nil, preferences: UserDefaults? = nil, makeRemote: ((BackendCredentials) throws -> RemoteChatStore)? = nil,
-         createSession: ((String, UUID) async throws -> BackendCredentials)? = nil) {
-        self.direct = direct
+         createSession: ((URL, String, UUID) async throws -> BackendCredentials)? = nil,
+         fetchOpenRouterModels: (() async throws -> [RouterModel])? = nil) {
+        self.fetchOpenRouterModels = fetchOpenRouterModels ?? OpenRouterCatalog().models
         self.ollama = ollama
         self.preferences = preferences
         self.localAccess = preferences?.bool(forKey: "ollama-enabled") == true
@@ -113,21 +114,22 @@ final class ChatStore {
         self.push = push
         self.makeRemote = makeRemote ?? { try RemoteChatStore(client: BackendClient($0)) }
         let client = BackendSessionClient()
-        self.createSession = createSession ?? { try await client.create(key: $0, deviceID: $1) }
-        if remote != nil { bootstrap = nil }
-        else { restoreConnection() }
+        self.createSession = createSession ?? { try await client.create(endpoint: $0, accessToken: $1, deviceID: $2) }
+        if let remote {
+            serverAddress = remote.client.credentials.url.absoluteString
+            bootstrap = nil
+        } else { restoreConnection() }
         localSelected = localAccess && self.remote == nil
     }
     private func restoreConnection() {
         do {
-            if let credentials = try sessions.connection(), NeonBackend.matches(credentials) {
-                let restored = try makeRemote(credentials)
-                direct.pauseAll()
-                remote = restored
+            if let credentials = try sessions.connection() {
+                serverAddress = credentials.url.absoluteString
+                remote = try makeRemote(credentials)
                 bootstrap = nil
             }
         } catch {
-            bootstrap = .failed("Neon cannot restore your saved connection. Unlock this device and allow Keychain access if prompted, then reopen Neon or enter your OpenRouter key.")
+            bootstrap = .failed("Neon cannot restore your saved connection. Unlock this device and allow Keychain access if prompted, then reopen Neon or enter your server access token.")
         }
     }
     private func localStore(_ id: UUID) -> DirectChatStore? { ollama?.chat(id) == nil ? nil : ollama }
@@ -179,6 +181,7 @@ final class ChatStore {
     func setMetadata(_ id: UUID, title: String? = nil, pinned: Bool? = nil) async throws {
         if let local = localStore(id) {
             guard local.chat(id)?.isArchived == false else { return }
+            if title != nil { local.cancelAutomaticTitle(id) }
             local.update(id) { if let title { $0.title = title }; if let pinned { $0.pinned = pinned } }
             return
         }
@@ -274,23 +277,23 @@ final class ChatStore {
     func removeQueued(_ id: UUID, messageID: UUID) { if let local = localStore(id) { if local.chat(id)?.isArchived == false { local.removeQueued(id, messageID: messageID) } } else { remote?.removeQueued(id, messageID: messageID) } }
     func edit(_ id: UUID, messageID: UUID, text: String) { if let local = localStore(id) { local.edit(id, messageID: messageID, text: text); localSelected = true } else { remote?.fork(id, messageID: messageID, text: text); localSelected = false } }
     func loadModels() async {
-        async let openRouterModels: Void = loadOpenRouterModels()
+        async let catalog: Void = loadOpenRouterModels()
         async let localModels: Void = loadOllamaModels()
-        _ = await (openRouterModels, localModels)
+        _ = await (catalog, localModels)
     }
     private func loadOpenRouterModels() async {
-        direct.error = nil
-        await direct.loadModels()
-        openRouterCatalogError = direct.error
-        if direct.error == nil {
-            for chat in remote?.conversations ?? [] where chat.reasoningEffort != nil {
-                if !catalogReasoningEfforts(for: chat.id).contains(chat.reasoningEffort!) {
+        do {
+            openRouterModels = try await fetchOpenRouterModels()
+            openRouterCatalogError = nil
+            for chat in remote?.conversations ?? [] {
+                if let effort = chat.reasoningEffort, !catalogReasoningEfforts(for: chat.id).contains(effort) {
                     remote?.update(chat.id) { $0.reasoningEffort = nil }
                 }
             }
+        } catch {
+            openRouterCatalogError = error.localizedDescription
+            if ollama == nil { ownError = error.localizedDescription }
         }
-        if ollama == nil, let error = direct.error { ownError = error }
-        direct.error = nil
     }
     private func loadOllamaModels() async {
         ollama?.error = nil
@@ -298,86 +301,78 @@ final class ChatStore {
         ollamaCatalogError = ollama?.error
         ollama?.error = nil
     }
-    func saveProviderKey(_ key: String) async -> Bool {
-        let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return await saveConnectedKey(key) }
-        if remote != nil && !authenticationRequired { return await saveConnectedKey(key) }
+    func connect(to address: String, accessToken: String) async -> Bool {
+        let accessToken = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !accessToken.isEmpty, accessToken.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            showConnectionFailure("Enter a valid Neon server access token.")
+            return false
+        }
+        guard !accessToken.lowercased().hasPrefix("sk-or-") else {
+            showConnectionFailure("Enter the Neon server access token. Configure your OpenRouter key on the server.")
+            return false
+        }
+        let endpoint: URL
+        do { endpoint = try BackendCredentials.endpoint(address) }
+        catch {
+            showConnectionFailure(error.localizedDescription)
+            return false
+        }
+        let previous = remote
+        let previousCredentials = previous?.client.credentials
+        let changingServer = previousCredentials.map { $0.url != endpoint } ?? false
+        if previous != nil && !changingServer && !authenticationRequired {
+            ownError = "Neon is already connected to this server."
+            return false
+        }
         connectionGeneration = UUID()
         let generation = connectionGeneration
         sessionCreation?.cancel()
-        bootstrap = .connecting
+        if previous == nil || authenticationRequired { bootstrap = .connecting }
         ownError = nil
         remote?.error = nil
         let deviceID = sessions.deviceID
         let create = createSession
-        let request = Task { try await create(key, deviceID) }
+        let request = Task { try await create(endpoint, accessToken, deviceID) }
         sessionCreation = request
         defer { if connectionGeneration == generation { sessionCreation = nil } }
         do {
             let credentials = try await request.value
             guard connectionGeneration == generation, !request.isCancelled else { return false }
-            guard NeonBackend.matches(credentials), credentials.serverID != nil else {
+            guard credentials.url == endpoint, credentials.serverID != nil else {
                 throw RouterError(message: "Neon returned an invalid connection. Please retry.")
             }
-            if let previous = remote, previous.client.credentials.serverID != credentials.serverID {
-                throw RouterError(message: "This key opens a different workspace. Enter the key for your current chats.")
+            if let previousCredentials, !changingServer, previousCredentials.serverID != credentials.serverID {
+                throw RouterError(message: "This connection opens a different workspace. Your current chats are still saved on this device.")
             }
             let replacement = try makeRemote(credentials)
             do { try sessions.saveConnection(credentials) }
             catch {
                 throw RouterError(message: "Neon couldn’t save this device’s session in Keychain. Unlock Keychain or allow access if prompted, then try again.")
             }
-            replacement.hasKey = true
-            if remote == nil { localSelected = false }
-            remote?.suspend()
+            if previous == nil || changingServer { localSelected = false }
+            previous?.suspend()
+            if let previous, changingServer { retireNotificationRegistration(on: previous.client, generation: generation) }
+            serverAddress = endpoint.absoluteString
             remote = replacement
             bootstrap = nil
             ownError = nil
-            if foreground { replacement.start() }
+            if foreground {
+                replacement.start()
+                Task { await registerNotifications(); await openPendingNotification() }
+            }
             return true
         } catch {
             guard connectionGeneration == generation else { return false }
-            let message = "Could not connect. \(error.localizedDescription)"
-            bootstrap = .failed(message)
-            if localAccess { ownError = message }
+            showConnectionFailure("Could not connect. \(error.localizedDescription)")
             return false
         }
     }
-    private func saveConnectedKey(_ key: String) async -> Bool {
-        guard let remote, !authenticationRequired else { return false }
-        struct Body: Encodable { let key: String }
-        let generation = connectionGeneration
-        do {
-            let state: KeyState = try await remote.client.send("v1/settings/openrouter-key", method: "PUT", body: Body(key: key))
-            guard connectionGeneration == generation, self.remote === remote else { return false }
-            remote.hasKey = state.configured
-            remote.invalidateKeyAllowance()
-            guard state.configured == !key.isEmpty else {
-                ownError = key.isEmpty
-                    ? "Neon couldn’t confirm that your API key was removed. Try again."
-                    : "Neon couldn’t confirm that your API key was saved. Try again."
-                return false
-            }
-            await remote.retryPending()
-            return true
-        } catch {
-            guard connectionGeneration == generation, self.remote === remote else { return false }
-            switch (error as? BackendFailure)?.status {
-            case 400: ownError = "Enter a valid OpenRouter API key."
-            case 401:
-                remote.requireAuthentication()
-                ownError = "Your Neon session expired. Enter your OpenRouter API key again to reconnect."
-            case 409: ownError = "This key belongs to another workspace. Enter the key for your current chats."
-            case 422: ownError = "OpenRouter rejected this API key. Check it and try again."
-            case 429: ownError = "Too many attempts. Wait a moment and try again."
-            case 503: ownError = "Neon couldn’t verify your key right now. Try again shortly."
-            default:
-                ownError = error is URLError
-                    ? "Neon couldn’t reach the server. Check your connection and try again."
-                    : "Neon couldn’t finish the request. Try again."
-            }
-            return false
+    private func showConnectionFailure(_ message: String) {
+        if remote == nil || authenticationRequired {
+            bootstrap = .failed(message)
+            if !localAccess { return }
         }
+        ownError = message
     }
     func disconnect(forgetConnection: (() throws -> Void)? = nil) async {
         do {
@@ -387,25 +382,26 @@ final class ChatStore {
             connectionGeneration = UUID()
             let generation = connectionGeneration
             sessionCreation?.cancel(); sessionCreation = nil
-            bootstrap = .needsKey
+            bootstrap = .needsConnection
             previous?.suspend(); remote = nil
-            if let previous {
-                let deviceID = push.rotateRegistration()
-                let coordinator = push
-                Task { [weak self] in
-                    do { try await coordinator.unregister(from: previous.client, deviceID: deviceID, updateState: false) }
-                    catch {
-                        guard let self, self.connectionGeneration == generation else { return }
-                        self.ownError = "This device disconnected. Notification cleanup is pending on the previous connection."
-                    }
-                }
-            }
+            if let previous { retireNotificationRegistration(on: previous.client, generation: generation) }
         } catch { self.error = "Disconnect was not completed: \(error.localizedDescription)" }
+    }
+    private func retireNotificationRegistration(on client: BackendClient, generation: UUID) {
+        let deviceID = push.rotateRegistration()
+        let coordinator = push
+        Task { [weak self] in
+            do { try await coordinator.unregister(from: client, deviceID: deviceID, updateState: false) }
+            catch {
+                guard let self, self.connectionGeneration == generation else { return }
+                self.ownError = "Notification cleanup is pending on the previous server."
+            }
+        }
     }
     func activate() {
         foreground = true
         remote?.start()
-        if direct.models.isEmpty, startupCatalogLoad == nil {
+        if openRouterModels.isEmpty, startupCatalogLoad == nil {
             startupCatalogLoad = Task { [weak self] in
                 guard let self else { return }
                 await loadOpenRouterModels()
@@ -419,12 +415,9 @@ final class ChatStore {
         if sessionCreation != nil {
             connectionGeneration = UUID()
             sessionCreation?.cancel(); sessionCreation = nil
-            let message = "Saving was interrupted. Try again."
-            bootstrap = .failed(message)
-            if localAccess { ownError = message }
+            showConnectionFailure("Connecting was interrupted. Try again.")
         }
         remote?.suspend()
-        direct.pauseAll()
         ollama?.pauseAll()
     }
     func refresh() async { await remote?.retryPending(); await registerNotifications(); await openPendingNotification() }

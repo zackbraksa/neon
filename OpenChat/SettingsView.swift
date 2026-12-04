@@ -1,17 +1,14 @@
 import SwiftUI
 
 struct SettingsView: View {
-    private enum Topic: Hashable { case openRouter, personalization, notifications, privacy }
+    private enum Topic: Hashable { case server, openRouter, personalization, notifications, privacy }
     @Bindable var store: ChatStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage("display-name") private var displayName = ""
-    @State private var key = ""
-    @State private var keySaved = false
     @State private var busy = false
     @State private var allowanceRefresh = 0
     @State private var path: [Topic] = []
-    @State private var confirmKeyRemoval = false
 
     private var keyActionsLayout: AnyLayout {
         dynamicTypeSize.isAccessibilitySize
@@ -29,6 +26,9 @@ struct SettingsView: View {
         NavigationStack(path: navigationPath) {
             Form {
                 Section("Connection") {
+                    NavigationLink(value: Topic.server) {
+                        settingsRow("Neon server", icon: "server.rack", status: store.authenticationRequired ? "Reconnect" : store.isRemote ? "Connected" : "Set up")
+                    }
                     #if os(macOS)
                     if store.ollamaAvailable {
                         LabeledContent("Ollama", value: "On this Mac")
@@ -36,14 +36,11 @@ struct SettingsView: View {
                             .font(ChatAppearance.caption).foregroundStyle(.secondary)
                     }
                     #endif
-                    if store.hasKey {
+                    if store.isRemote {
                         NavigationLink(value: Topic.openRouter) {
-                            settingsRow("OpenRouter", icon: "key.fill", status: "Connected")
+                            settingsRow("OpenRouter", icon: "key.fill", status: store.hasKey ? "Configured on server" : "Server setup needed")
                         }
-                    } else {
-                        keyEditor
                     }
-                    if keySaved { keySavedMessage }
                 }
                 Section("Preferences") {
                     NavigationLink(value: Topic.personalization) {
@@ -74,17 +71,6 @@ struct SettingsView: View {
         .alert("Neon", isPresented: Binding(get: { !busy && store.error != nil }, set: { if !$0 { store.error = nil } })) {
             Button("OK") { store.error = nil }
         } message: { Text(store.error ?? "") }
-        .confirmationDialog("Remove API key for all devices?", isPresented: $confirmKeyRemoval, titleVisibility: .visible) {
-            Button("Remove API key", role: .destructive) {
-                run {
-                    keySaved = false
-                    if await store.saveProviderKey("") { allowanceRefresh += 1 }
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This removes the shared workspace’s OpenRouter key on every device. Your chats are kept. Add a key again to resume sending.")
-        }
         .frame(minWidth: 320, idealWidth: 560, minHeight: 520)
     }
     @ToolbarContentBuilder private var doneToolbar: some ToolbarContent {
@@ -94,6 +80,8 @@ struct SettingsView: View {
     }
     @ViewBuilder private func topicView(_ topic: Topic) -> some View {
         switch topic {
+        case .server:
+            NeonServerSettings(store: store, busy: $busy) { path.append(.openRouter) }
         case .openRouter:
             openRouterSettings
         case .personalization:
@@ -128,7 +116,7 @@ struct SettingsView: View {
                     #endif
                 }
                 Section("Storage") {
-                    Text("Neon stores OpenRouter chats on its backend and keeps a local cache on this device. Your OpenRouter key is stored encrypted on Neon’s backend and used with OpenRouter.")
+                    Text("Neon stores OpenRouter chats on its backend and keeps a local cache on this device. OpenRouter credentials are configured by the server operator.")
                     #if os(macOS)
                     Text("Ollama chats, drafts and queued messages are saved separately on this Mac. They do not sync to other devices. Switching conversations preserves each provider’s history.")
                     #endif
@@ -139,8 +127,8 @@ struct SettingsView: View {
     private var openRouterSettings: some View {
         Form {
             Section {
-                keyEditor
-                if keySaved { keySavedMessage }
+                Text(store.hasKey ? "OpenRouter is configured on your Neon server." : "Configure OPENROUTER_API_KEY on your Neon server to enable replies.")
+                    .foregroundStyle(.secondary)
             }
             Section {
                 allowanceRow
@@ -149,60 +137,11 @@ struct SettingsView: View {
             } header: {
                 Text("Key allowance")
             } footer: {
-                Text("Your API key’s spending allowance. View your account balance on OpenRouter.")
-            }
-            if store.hasKey {
-                Section {
-                    Button(role: .destructive) { confirmKeyRemoval = true } label: {
-                        Label("Remove API key…", systemImage: "trash").frame(minHeight: 44)
-                    }
-                } footer: {
-                    Text("Affects the shared workspace on every device. Chats are retained.")
-                }
+                Text("The server’s OpenRouter key allowance. View the account balance on OpenRouter.")
             }
         }
         .formStyle(.grouped).navigationTitle("OpenRouter")
         .task(id: allowanceRefresh) { await store.refreshKeyAllowance() }
-    }
-    private var keyEditor: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label(store.hasKey ? "Update API key" : "OpenRouter API key", systemImage: "key.fill")
-                .font(ChatAppearance.headline)
-            SecureField(text: $key, prompt: Text("Paste your OpenRouter API key")) { Text("OpenRouter API key") }
-                .labelsHidden().textFieldStyle(.roundedBorder).autocorrectionDisabled()
-                .controlSize(.large).frame(minHeight: 44)
-                #if os(iOS)
-                .textInputAutocapitalization(.never)
-                #endif
-                .accessibilityLabel("OpenRouter API key")
-            Text("Saving sends this key to your configured Neon server for encrypted storage and OpenRouter access. Updating it keeps your chats.")
-                .font(ChatAppearance.caption).foregroundStyle(.secondary)
-            keyActionsLayout {
-                Button("Save API key") {
-                    run {
-                        keySaved = false
-                        if await store.saveProviderKey(key) {
-                            key = ""
-                            keySaved = true
-                            allowanceRefresh += 1
-                        } else if store.error == nil {
-                            if case .failed(let message) = store.bootstrap { store.error = message }
-                            else { store.error = "Saving was interrupted. Try again." }
-                        }
-                    }
-                }
-                .buttonStyle(.borderedProminent).controlSize(.large)
-                .foregroundStyle(busy || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? ChatAppearance.muted : ChatAppearance.canvas)
-                .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                Link("Get API key", destination: URL(string: "https://openrouter.ai/settings/keys")!)
-                    .foregroundStyle(ChatAppearance.accent).frame(minHeight: 44)
-            }
-        }.padding(.vertical, 4)
-            .onChange(of: key) { if !key.isEmpty { keySaved = false } }
-    }
-    private var keySavedMessage: some View {
-        Label("OpenRouter API key saved", systemImage: "checkmark.circle")
-            .font(ChatAppearance.caption).foregroundStyle(ChatAppearance.accent)
     }
     private func settingsRow(_ title: String, icon: String, status: String? = nil) -> some View {
         keyActionsLayout {
@@ -222,7 +161,7 @@ struct SettingsView: View {
             case .loading:
                 ProgressView().controlSize(.small).accessibilityLabel("Loading key allowance")
             case .loaded(let allowance):
-                if !allowance.configured { Text("No API key").foregroundStyle(.secondary) }
+                if !allowance.configured { Text("Server setup needed").foregroundStyle(.secondary) }
                 else if allowance.limit == nil { Text("No key limit").foregroundStyle(.secondary) }
                 else if let remaining = allowance.remaining {
                     Text(remaining, format: .currency(code: "USD").precision(.fractionLength(2...4))).monospacedDigit()
@@ -243,6 +182,73 @@ struct SettingsView: View {
         guard !busy else { return }
         busy = true
         Task { await work(); busy = false }
+    }
+}
+
+private struct NeonServerSettings: View {
+    @Bindable var store: ChatStore
+    @Binding var busy: Bool
+    let openRouterSettings: () -> Void
+    @State private var address: String
+    @State private var accessToken = ""
+
+    init(store: ChatStore, busy: Binding<Bool>, openRouterSettings: @escaping () -> Void) {
+        self.store = store
+        _busy = busy
+        self.openRouterSettings = openRouterSettings
+        _address = State(initialValue: store.serverAddress)
+    }
+    private var isCurrentServer: Bool {
+        store.isRemote && !store.authenticationRequired &&
+        (try? BackendCredentials.endpoint(address)) == (try? BackendCredentials.endpoint(store.serverAddress))
+    }
+    private var canConnect: Bool {
+        !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    var body: some View {
+        Form {
+            Section {
+                BackendServerURLField(address: $address)
+            } footer: {
+                Text("Each server keeps its own chats. Connecting to another server keeps your existing chats and unsent messages saved separately on this device.")
+            }
+            Section {
+                if isCurrentServer {
+                    Label("Connected to this server", systemImage: "checkmark.circle")
+                        .foregroundStyle(ChatAppearance.accent)
+                    Button("View OpenRouter allowance", action: openRouterSettings)
+                        .frame(minHeight: 44)
+                } else {
+                    SecureField("Server access token", text: $accessToken)
+                        .textFieldStyle(.roundedBorder).autocorrectionDisabled()
+                        .controlSize(.large).frame(minHeight: 44)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .accessibilityLabel("Server access token")
+                    Text("Enter the Neon access token supplied by your server operator. OpenRouter credentials are configured on the server.")
+                        .font(ChatAppearance.caption).foregroundStyle(.secondary)
+                    Button(store.isConnecting ? "Connecting…" : "Connect") {
+                        busy = true
+                        Task {
+                            if await store.connect(to: address, accessToken: accessToken) {
+                                address = store.serverAddress
+                                accessToken = ""
+                            } else if store.error == nil {
+                                if case .failed(let message) = store.bootstrap { store.error = message }
+                                else { store.error = "Connecting was interrupted. Try again." }
+                            }
+                            busy = false
+                        }
+                    }
+                    .buttonStyle(.borderedProminent).controlSize(.large)
+                    .foregroundStyle(canConnect ? ChatAppearance.canvas : ChatAppearance.muted)
+                    .disabled(!canConnect || store.isConnecting)
+                }
+            }
+        }
+        .formStyle(.grouped).navigationTitle("Neon server")
     }
 }
 

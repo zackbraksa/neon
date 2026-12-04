@@ -7,29 +7,22 @@ final class DirectChatStore {
     var selectedID: UUID?
     var models: [RouterModel] = []
     var error: String?
-    var hasKey = false
     private(set) var active: [UUID: UUID] = [:]
     @ObservationIgnored private var tasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var tickers: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var pending: [UUID: String] = [:]
     @ObservationIgnored private var draftSaves: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var titleTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var disk: ConversationDisk?
-    @ObservationIgnored private let router: any DirectChatTransport
-    @ObservationIgnored private let readKey: () throws -> String
-    @ObservationIgnored private let writeKey: (String) throws -> Void
-    private let requiresKey: Bool
-    private let defaultModel: String
+    @ObservationIgnored private let transport: any DirectChatTransport
+    @ObservationIgnored private let titleGenerator: ConversationTitleGenerator
 
-    init(storage: ConversationDisk? = nil, storageDirectory: URL? = nil,
-         readKey: @escaping () throws -> String = { try Keychain.read() },
-         writeKey: @escaping (String) throws -> Void = { try Keychain.save($0) },
-         router: any DirectChatTransport = OpenRouter(), requiresKey: Bool = true,
-         defaultModel: String = "openrouter/auto") {
-        self.router = router
-        self.readKey = readKey
-        self.writeKey = writeKey
-        self.requiresKey = requiresKey
-        self.defaultModel = defaultModel
+    init(storage: ConversationDisk? = nil,
+         storageDirectory: URL = URL.applicationSupportDirectory.appendingPathComponent("OpenChat/Ollama", isDirectory: true),
+         transport: any DirectChatTransport = Ollama(),
+         titleGenerator: ConversationTitleGenerator = .onDevice) {
+        self.transport = transport
+        self.titleGenerator = titleGenerator
         do {
             let storage = try storage ?? ConversationDisk(directory: storageDirectory)
             let loaded = try storage.load()
@@ -39,7 +32,6 @@ final class DirectChatStore {
                 if chat.messages.contains(where: { $0.status == .queued }) { chat.paused = true }
                 return chat
             }
-            hasKey = try !requiresKey || !readKey().isEmpty
         } catch { self.error = error.localizedDescription }
         selectedID = conversations.first?.id
         if conversations.isEmpty && disk != nil { newChat() }
@@ -67,12 +59,13 @@ final class DirectChatStore {
     }
     func newChat() {
         var chat = Conversation()
-        chat.model = defaultModel
+        chat.model = ""
         conversations.insert(chat, at: 0)
         selectedID = chat.id
         persist(chat.id)
     }
     func archive(_ id: UUID) {
+        cancelAutomaticTitle(id)
         stop(id)
         update(id) { $0.archived = true; $0.paused = true }
         if selectedID == id { selectedID = conversations.first { !$0.isArchived }?.id }
@@ -90,20 +83,13 @@ final class DirectChatStore {
     func delete(_ id: UUID) throws {
         stop(id)
         try disk?.delete(id)
+        cancelAutomaticTitle(id)
         draftSaves.removeValue(forKey: id)?.cancel()
         conversations.removeAll { $0.id == id }
         if selectedID == id { selectedID = conversations.first(where: { !$0.isArchived })?.id }
     }
-    func saveKey(_ key: String) -> Bool {
-        do {
-            let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
-            try writeKey(key)
-            hasKey = !key.isEmpty
-            return true
-        } catch { self.error = error.localizedDescription; return false }
-    }
     func loadModels() async {
-        do { models = try await router.models() }
+        do { models = try await transport.models() }
         catch { self.error = error.localizedDescription }
     }
     func send(_ id: UUID, steer: Bool = false, text override: String? = nil) {
@@ -111,44 +97,50 @@ final class DirectChatStore {
         let text = (override ?? chat.draft).trimmingCharacters(in: .whitespacesAndNewlines)
         let images = override == nil ? chat.draftImages ?? [] : []
         guard !text.isEmpty || !images.isEmpty else { return }
-        guard requiresKey || images.isEmpty else { error = "Image input is available with OpenRouter. Remove the images before sending to Ollama."; return }
-        do { try ImageAttachment.validate(images) } catch { self.error = error.localizedDescription; return }
-        guard hasKey else { error = "Add your OpenRouter API key in Settings first."; return }
+        guard images.isEmpty else { error = "Image input is available with OpenRouter. Remove the images before sending to Ollama."; return }
         guard !chat.model.isEmpty else { error = "Choose an installed Ollama model before sending."; return }
-        if requiresKey, let effort = chat.reasoningEffort,
-           models.first(where: { $0.id == chat.model })?.reasoningEfforts.contains(effort) != true {
-            error = "Refresh the model catalog or choose Default reasoning effort before sending."
-            return
-        }
         if steer { stop(id) }
         let busy = active[id] != nil
+        let fallback = String(text.prefix(60))
         update(id) {
-            $0.enqueue(text, prioritize: steer, model: requiresKey ? chat.model : nil, reasoningEffort: requiresKey ? chat.reasoningEffort : nil, images: images.isEmpty ? nil : images)
+            $0.enqueue(text, prioritize: steer)
             if override == nil { $0.draft = ""; $0.draftImages = nil }
             $0.updated = Date()
-            if $0.title == "New conversation", !text.isEmpty { $0.title = String(text.prefix(60)) }
+            if $0.title == Conversation.untitled { $0.title = fallback }
         }
         if !busy { startNext(id) }
+        if chat.title == Conversation.untitled, chat.messages.isEmpty {
+            generateTitle(id, prompt: text, fallback: fallback)
+        }
+    }
+    func cancelAutomaticTitle(_ id: UUID) {
+        titleTasks.removeValue(forKey: id)?.cancel()
+    }
+    private func generateTitle(_ id: UUID, prompt: String, fallback: String) {
+        titleTasks[id] = Task { [weak self, titleGenerator] in
+            let title = await titleGenerator.title(for: prompt)
+            guard !Task.isCancelled, let self else { return }
+            defer { self.titleTasks[id] = nil }
+            guard let title, title != fallback, let current = self.chat(id),
+                  !current.isArchived, current.title == fallback else { return }
+            self.update(id) { $0.title = title }
+        }
     }
     func startNext(_ id: UUID) {
         guard active[id] == nil, let chat = chat(id), !chat.isArchived, !chat.model.isEmpty, let next = chat.messages.first(where: { $0.status == .queued }) else { return }
-        guard requiresKey || chat.requestMessages.allSatisfy({ ($0.images ?? []).isEmpty }) && (next.images ?? []).isEmpty else {
+        guard chat.requestMessages.allSatisfy({ ($0.images ?? []).isEmpty }), (next.images ?? []).isEmpty else {
             error = "Image input is available with OpenRouter. This Ollama queue has been kept without sending."
             return
         }
-        var key: String
-        do { key = requiresKey ? try readKey() : "" } catch { self.error = error.localizedDescription; return }
-        guard !requiresKey || !key.isEmpty else { error = "Add your API key in Settings."; return }
         update(id) { c in
             if let i = c.messages.firstIndex(where: { $0.id == next.id }) { c.messages[i].status = .complete }
         }
-        begin(id, key: key, model: requiresKey ? next.model ?? chat.model : chat.model,
-              reasoningEffort: requiresKey ? next.reasoningEffort : nil)
+        begin(id, model: chat.model)
     }
-    private func begin(_ id: UUID, key: String, model: String, reasoningEffort: ReasoningEffort?) {
+    private func begin(_ id: UUID, model: String) {
         guard let chat = chat(id) else { return }
         let run = UUID()
-        let response = Message(role: .assistant, content: "", status: .streaming, model: model, reasoningEffort: reasoningEffort)
+        let response = Message(role: .assistant, content: "", status: .streaming, model: model)
         let history = chat.requestMessages
         active[id] = run
         update(id) { $0.insertResponse(response); $0.paused = false }
@@ -167,7 +159,7 @@ final class DirectChatStore {
             guard let self else { return }
             var succeeded = false
             do {
-                try await self.router.stream(key: key, model: model, messages: history, reasoningEffort: reasoningEffort, onMetadata: { [weak self] metadata in
+                try await self.transport.stream(model: model, messages: history, onMetadata: { [weak self] metadata in
                     guard let self, self.active[id] == run else { return }
                     self.update(id) { conversation in
                         guard let index = conversation.messages.firstIndex(where: { $0.id == response.id }) else { return }
@@ -229,7 +221,7 @@ final class DirectChatStore {
     func resume(_ id: UUID) {
         guard active[id] == nil, chat(id)?.isArchived == false else { return }
         if chat(id)?.messages.contains(where: { $0.status == .queued }) == true { startNext(id); return }
-        update(id) { $0.messages.append(Message(role: .user, content: "Continue from where you stopped without repeating what you already wrote.", status: .queued, model: requiresKey ? $0.model : nil, reasoningEffort: requiresKey ? $0.reasoningEffort : nil)) }
+        update(id) { $0.enqueue("Continue from where you stopped without repeating what you already wrote.") }
         startNext(id)
     }
     func removeQueued(_ id: UUID, messageID: UUID) {
@@ -244,7 +236,7 @@ final class DirectChatStore {
         fork.reasoningEffort = original.reasoningEffort
         fork.messages = Array(original.messages.prefix(i)).filter { $0.status != .queued }
         fork.recover()
-        fork.messages.append(Message(role: .user, content: text, status: .queued, model: requiresKey ? fork.model : nil, reasoningEffort: requiresKey ? fork.reasoningEffort : nil, images: original.messages[i].images))
+        fork.enqueue(text, images: original.messages[i].images)
         conversations.insert(fork, at: 0)
         selectedID = fork.id
         persist(fork.id)

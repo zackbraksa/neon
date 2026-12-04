@@ -121,4 +121,29 @@ final class TranscriptScrollTests: XCTestCase {
         XCTAssertFalse(state.showsArrow)
         XCTAssertFalse(state.interacting)
     }
+
+    func testOnlyFollowingStreamingGrowthAnimates() {
+        let tracker = TranscriptScrollTracker()
+        XCTAssertEqual(tracker.receive(metrics(0), animateGrowth: true), .immediate)
+        XCTAssertNil(tracker.receive(metrics(), animateGrowth: true))
+        XCTAssertEqual(tracker.receive(metrics(500, content: 1040), animateGrowth: true), .animated)
+        XCTAssertFalse(tracker.showsArrow)
+        XCTAssertNil(tracker.receive(metrics(510, content: 1040), animateGrowth: true))
+        XCTAssertFalse(tracker.showsArrow)
+        XCTAssertEqual(tracker.receive(metrics(540, content: 1040, viewport: 300), animateGrowth: true), .immediate)
+        XCTAssertEqual(tracker.receive(metrics(740, content: 1080, viewport: 300), animateGrowth: false), .immediate)
+
+        tracker.interactionBegan()
+        XCTAssertNil(tracker.receive(metrics(700, content: 1080, viewport: 300), animateGrowth: true))
+        XCTAssertTrue(tracker.showsArrow)
+        XCTAssertFalse(tracker.scrollBecameIdle())
+        XCTAssertNil(tracker.receive(metrics(700, content: 1200, viewport: 300), animateGrowth: true))
+
+        XCTAssertNil(tracker.receive(metrics(900, content: 1200, viewport: 300), animateGrowth: true))
+        XCTAssertFalse(tracker.showsArrow)
+        XCTAssertEqual(tracker.receive(metrics(900, content: 1240, viewport: 300), animateGrowth: true), .animated)
+        XCTAssertFalse(tracker.showsArrow)
+        XCTAssertFalse(tracker.scrollBecameIdle())
+        XCTAssertTrue(tracker.showsArrow)
+    }
 }

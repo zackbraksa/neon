@@ -2,18 +2,8 @@ import Foundation
 
 protocol DirectChatTransport {
     func models() async throws -> [RouterModel]
-    func stream(key: String, model: String, messages: [WireMessage], onMetadata: (@MainActor (ResponseMetadata) -> Void)?, onText: @MainActor (String) -> Void) async throws
-    func stream(key: String, model: String, messages: [WireMessage], reasoningEffort: ReasoningEffort?, onMetadata: (@MainActor (ResponseMetadata) -> Void)?, onText: @MainActor (String) -> Void) async throws
+    func stream(model: String, messages: [WireMessage], onMetadata: (@MainActor (ResponseMetadata) -> Void)?, onText: @MainActor (String) -> Void) async throws
 }
-
-extension DirectChatTransport {
-    func stream(key: String, model: String, messages: [WireMessage], reasoningEffort: ReasoningEffort?, onMetadata: (@MainActor (ResponseMetadata) -> Void)?, onText: @MainActor (String) -> Void) async throws {
-        guard reasoningEffort == nil else { throw RouterError(message: "This provider does not support reasoning effort.") }
-        try await stream(key: key, model: model, messages: messages, onMetadata: onMetadata, onText: onText)
-    }
-}
-
-extension OpenRouter: DirectChatTransport {}
 
 struct Ollama: DirectChatTransport {
     static let modelPrefix = "ollama://"
@@ -41,7 +31,7 @@ struct Ollama: DirectChatTransport {
         } catch is CancellationError { throw CancellationError() }
         catch { throw RouterError(message: "Could not connect to Ollama. Start Ollama on this Mac, then refresh models.") }
     }
-    func stream(key: String, model: String, messages: [WireMessage], onMetadata: (@MainActor (ResponseMetadata) -> Void)? = nil, onText: @MainActor (String) -> Void) async throws {
+    func stream(model: String, messages: [WireMessage], onMetadata: (@MainActor (ResponseMetadata) -> Void)? = nil, onText: @MainActor (String) -> Void) async throws {
         guard messages.allSatisfy({ ($0.images ?? []).isEmpty }) else {
             throw RouterError(message: "Image input is available with OpenRouter. Ollama image input is not supported.")
         }

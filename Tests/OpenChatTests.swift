@@ -2,17 +2,6 @@ import XCTest
 @testable import OpenChat
 
 final class OpenChatTests: XCTestCase {
-    func testSSEFraming() {
-        var parser = SSEParser()
-        XCTAssertNil(parser.consume(": heartbeat"))
-        XCTAssertNil(parser.consume(""))
-        XCTAssertNil(parser.consume("data: first"))
-        XCTAssertNil(parser.consume("data: second"))
-        XCTAssertEqual(parser.consume(""), "first\nsecond")
-        XCTAssertNil(parser.consume(""))
-        XCTAssertNil(parser.consume("data: [DONE]"))
-        XCTAssertEqual(parser.consume(""), "[DONE]")
-    }
     func testQueuedMessagesCannotLeakIntoCurrentRequestAndMaintainTurnOrder() {
         var chat = Conversation()
         chat.messages = [Message(role: .user, content: "First")]

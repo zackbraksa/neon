@@ -45,7 +45,7 @@ struct MessageView: View {
                         }.padding(.vertical, 12).accessibilityLabel("Waiting for the response")
                     } else {
                         if message.status == .stopped { Text("Stopped").font(ChatAppearance.caption).foregroundStyle(ChatAppearance.muted) }
-                        if !message.content.isEmpty { MarkdownBody(content: message.content, streaming: message.status == .streaming) }
+                        if !message.content.isEmpty { MarkdownBody(content: message.content, streaming: message.status == .streaming).equatable() }
                         else if message.status == .failed && message.failure == nil {
                             Text("Response interrupted.").font(ChatAppearance.subheadline).foregroundStyle(ChatAppearance.muted)
                         }
@@ -103,9 +103,21 @@ struct MessageView: View {
             }
             if !readOnly && isUser && [.complete, .queued, .failed].contains(message.status) {
                 Menu {
-                    if message.status == .complete { Button("Edit in a new branch", systemImage: "pencil", action: edit) }
-                    if message.status == .queued { Button("Remove from queue", systemImage: "xmark", action: remove) }
-                    if message.status == .failed { Button("Restore draft", systemImage: "arrow.uturn.backward", action: remove) }
+                    if message.status == .complete {
+                        Button(action: edit) {
+                            ChatAppearance.menuActionLabel(Text("Edit in a new branch"), systemImage: "pencil")
+                        }
+                    }
+                    if message.status == .queued {
+                        Button(action: remove) {
+                            ChatAppearance.menuActionLabel(Text("Remove from queue"), systemImage: "xmark")
+                        }
+                    }
+                    if message.status == .failed {
+                        Button(action: remove) {
+                            ChatAppearance.menuActionLabel(Text("Restore draft"), systemImage: "arrow.uturn.backward")
+                        }
+                    }
                 } label: {
                     Image(systemName: "ellipsis")
                         .frame(width: 18, height: 18)
