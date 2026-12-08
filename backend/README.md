@@ -65,7 +65,7 @@ JSON request/response bodies use camelCase. Use client-generated UUIDs for conve
 | POST | `/v1/threads/:id/fork` | `{ "targetJobId": "UUID", "threadId": "NEW_UUID", "jobId": "NEW_UUID", "prompt": "Edited message" }` |
 | GET | `/v1/jobs/:id` | Durable job snapshot, including partial answer |
 | GET | `/v1/jobs/:id/events` | Reconnectable SSE; optional `Last-Event-ID` header |
-| DELETE | `/v1/jobs/:id` | Remove a queued turn from execution by marking it stopped |
+| DELETE | `/v1/jobs/:id` | Remove a queued turn: marked stopped and left out of conversation snapshots |
 | PUT | `/v1/devices/:id` | `{ "token": "APNS_HEX_TOKEN" }`; requires configured APNs |
 | DELETE | `/v1/devices/:id` | Unregister device and remove its notification outbox |
 
@@ -127,7 +127,7 @@ metadata without changing delta offsets. Clients should accept missing fields
 from older backends.
 
 
-Sending while another response is running queues the turn. `steer: true` stops the current response and puts the new instruction ahead of existing queued turns. This starts a new provider request with the saved partial history; OpenRouter does not offer universal live steering. New sends release a paused queue; use `/resume` to release it without adding a turn. To continue a partial answer, enqueue a **new** user message asking the model to continue. A fork preserves the original conversation; retrying an existing fork ID returns 409, after which the client can fetch that deterministic thread ID.
+Sending while another response is running queues the turn. `steer: true` stops the current response and puts the new instruction ahead of existing queued turns. This starts a new provider request with the saved partial history; OpenRouter does not offer universal live steering. New sends release a paused queue; use `/resume` to release it without adding a turn. To continue a partial answer, enqueue a **new** user message asking the model to continue. A fork preserves the original conversation and names the branch after it with an ` · edited` suffix; retrying an existing fork ID returns 409, after which the client can fetch that deterministic thread ID.
 
 ### Image inputs
 

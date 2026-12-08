@@ -11,6 +11,12 @@ export interface Job extends ResponseMetadata {
 export class APIError extends Error {
   constructor(public statusCode: number, message: string) { super(message); }
 }
+/** Matches the app's local branch name within the 200 UTF-16 code unit title limit. */
+function branchTitle(source: string): string {
+  const suffix = ' · edited';
+  // Never leave half of a surrogate pair behind when shortening.
+  return source.slice(0, 200 - suffix.length).replace(/[\uD800-\uDBFF]$/, '') + suffix;
+}
 export class Store {
   readonly db: DatabaseSync;
   private runtimeLock?: DatabaseSync;
@@ -33,6 +39,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY, jobId TEXT NOT NULL REFERENCES jobs(id),
         deviceId TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE, attempts INTEGER NOT NULL DEFAULT 0,
         nextAttempt INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'pending', UNIQUE(jobId,deviceId));
+      CREATE TABLE IF NOT EXISTS removed_jobs(jobId TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE);
       `);
     this.db.prepare('INSERT OR IGNORE INTO metadata VALUES(?,?)').run('server-id', randomUUID());
     if (version.user_version < 2) this.transaction(() => {
@@ -225,6 +232,11 @@ export class Store {
     this.thread(workspaceId, threadId, includeArchived);
     return this.db.prepare('SELECT j.*,t.workspaceId FROM jobs j JOIN threads t ON t.id=j.threadId WHERE j.threadId=? AND t.workspaceId=? ORDER BY j.position').all(threadId, workspaceId).map(row => this.decodeJob(row));
   }
+  /** Jobs shown to clients. Removed queued turns stay stored so retries of their IDs never run them. */
+  transcript(workspaceId: string, threadId: string, includeArchived = false): Job[] {
+    const removed = new Set(this.db.prepare('SELECT r.jobId FROM removed_jobs r JOIN jobs j ON j.id=r.jobId WHERE j.threadId=?').all(threadId).map(row => row.jobId));
+    return this.jobs(workspaceId, threadId, includeArchived).filter(job => !removed.has(job.id));
+  }
   job(workspaceId: string, id: string): Job {
     const row = this.db.prepare('SELECT j.*,t.workspaceId FROM jobs j JOIN threads t ON t.id=j.threadId WHERE j.id=? AND t.workspaceId=?').get(id, workspaceId) as unknown as Job | undefined;
     if (!row) throw new APIError(404, 'Job not found');
@@ -306,14 +318,17 @@ export class Store {
       const thread = this.thread(workspaceId, threadId, true);
       if (thread.archived)
         this.db.prepare('UPDATE threads SET archived=0,revision=revision+1 WHERE id=? AND workspaceId=?').run(threadId, workspaceId);
-      return { ...this.thread(workspaceId, threadId), jobs: this.jobs(workspaceId, threadId) };
+      return { ...this.thread(workspaceId, threadId), jobs: this.transcript(workspaceId, threadId) };
     });
   }
   resume(workspaceId: string, threadId: string) { this.thread(workspaceId, threadId); this.db.prepare('UPDATE threads SET paused=0,revision=revision+1 WHERE id=?').run(threadId); }
   cancelQueued(workspaceId: string, id: string) {
-    const job = this.job(workspaceId, id);
-    if (job.status !== 'queued') throw new APIError(409, 'Only queued jobs can be removed');
-    this.db.prepare("UPDATE jobs SET status='stopped',updated=? WHERE id=?").run(Date.now(), id);
+    this.transaction(() => {
+      const job = this.job(workspaceId, id);
+      if (job.status !== 'queued') throw new APIError(409, 'Only queued jobs can be removed');
+      this.db.prepare('INSERT INTO removed_jobs(jobId) VALUES(?)').run(id);
+      this.db.prepare("UPDATE jobs SET status='stopped',updated=? WHERE id=?").run(Date.now(), id);
+    });
   }
   claim(): Job | undefined {
     return this.transaction(() => {
@@ -382,7 +397,7 @@ export class Store {
         this.thread(workspaceId, newThreadId, true);
         throw new APIError(409, 'Branch ID already exists');
       }
-      this.createThread(workspaceId, newThreadId, 'Edited conversation');
+      this.createThread(workspaceId, newThreadId, branchTitle(this.thread(workspaceId, threadId).title as string));
       for (const old of this.jobs(workspaceId, threadId).filter(j => j.position < target.position && (j.status === 'complete' || j.content))) {
         this.db.prepare('INSERT INTO jobs(id,threadId,position,prompt,model,status,content,created,updated,responseModel,inputTokens,outputTokens,totalTokens,costUSD,reasoningEffort,images) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
           .run(randomUUID(), newThreadId, old.position, old.prompt, old.model, old.status === 'running' ? 'stopped' : old.status, old.content, old.created, Date.now(), old.responseModel ?? null, old.inputTokens ?? null, old.outputTokens ?? null, old.totalTokens ?? null, old.costUSD ?? null, old.reasoningEffort, JSON.stringify(old.images));

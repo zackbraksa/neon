@@ -172,7 +172,7 @@ export async function buildServer(config: { store: Store; token: string; managed
   const includeArchivedQuery = booleanQuery('includeArchived');
   app.get<{ Params: { id: string }; Querystring: { includeArchived?: string } }>('/v1/threads/:id', {
     preValidation: includeArchivedQuery.preValidation, schema: { params: params('id'), querystring: includeArchivedQuery.querystring },
-  }, async request => ({ ...store.thread(request.workspaceId, request.params.id, request.query.includeArchived === 'true'), jobs: store.jobs(request.workspaceId, request.params.id, request.query.includeArchived === 'true') }));
+  }, async request => ({ ...store.thread(request.workspaceId, request.params.id, request.query.includeArchived === 'true'), jobs: store.transcript(request.workspaceId, request.params.id, request.query.includeArchived === 'true') }));
   app.delete<{ Params: { id: string } }>('/v1/threads/:id', { schema: { params: params('id') } }, async request => {
     store.deleteThread(request.workspaceId, request.params.id);
     worker.abortStopped();

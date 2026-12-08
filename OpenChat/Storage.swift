@@ -9,13 +9,22 @@ struct ConversationDisk {
         self.directory = directory
         try FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
     }
-    func load() throws -> [Conversation] {
+    /// An undecodable file is renamed, never deleted, so the other conversations still load.
+    /// Read failures still throw: the file may only be temporarily unavailable.
+    func load(onQuarantine: (URL) -> Void = { _ in }) throws -> [Conversation] {
         try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "json" }
-            .map { url in
-                var chat = try JSONDecoder().decode(Conversation.self, from: Data(contentsOf: url))
-                if recoverStreaming { chat.recover() }
-                return chat
+            .compactMap { url -> Conversation? in
+                let data = try Data(contentsOf: url)
+                do {
+                    var chat = try JSONDecoder().decode(Conversation.self, from: data)
+                    if recoverStreaming { chat.recover() }
+                    return chat
+                } catch is DecodingError {
+                    try FileManager.default.moveItem(at: url, to: url.appendingPathExtension("corrupt-\(UUID().uuidString)"))
+                    onQuarantine(url)
+                    return nil
+                }
             }.sorted { $0.updated > $1.updated }
     }
     func save(_ chat: Conversation) throws {

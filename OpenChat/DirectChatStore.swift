@@ -25,7 +25,9 @@ final class DirectChatStore {
         self.titleGenerator = titleGenerator
         do {
             let storage = try storage ?? ConversationDisk(directory: storageDirectory)
-            let loaded = try storage.load()
+            var damaged = 0
+            let loaded = try storage.load { _ in damaged += 1 }
+            if damaged > 0 { error = "Some Ollama conversations could not be read. Their files were kept aside and your other chats are available." }
             disk = storage
             conversations = loaded.map { value in
                 var chat = value

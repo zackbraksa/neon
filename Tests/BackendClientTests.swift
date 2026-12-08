@@ -375,6 +375,24 @@ private final class StubURLProtocol: URLProtocol {
         do { try await store.delete(chat.id); XCTFail("Pending send discarded") } catch { }
         XCTAssertEqual(try JSONDecoder().decode([PendingSend].self, from: Data(contentsOf: directory.appendingPathComponent("outbox.data"))).count, 1)
     }
+    func testDamagedConversationKeepsItsUnsentMessageVisible() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let credentials = try BackendCredentials(address: "https://example.test", token: String(repeating: "t", count: 32))
+        let disk = try ConversationDisk(directory: directory, recoverStreaming: false)
+        let healthy = Conversation(); try disk.save(healthy)
+        let id = UUID()
+        try Data("damaged".utf8).write(to: directory.appendingPathComponent("\(id).json"))
+        let pending = PendingSend(threadID: id, prompt: "Unsent question", model: "model", steer: false)
+        try JSONEncoder().encode([pending]).write(to: directory.appendingPathComponent("outbox.data"))
+
+        let store = try RemoteChatStore(client: BackendClient(credentials), directory: directory)
+        XCTAssertNotNil(store.chat(healthy.id))
+        XCTAssertNotNil(store.error)
+        XCTAssertEqual(store.chat(id)?.model, "model")
+        XCTAssertEqual(store.chat(id)?.messages.map(\.content), ["Unsent question"])
+        XCTAssertEqual(store.chat(id)?.messages.first?.status, .sending)
+    }
     func testDeletionOnAnotherDeviceRemovesSavedDraftAndCache() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { StubURLProtocol.handler = nil; try? FileManager.default.removeItem(at: directory) }

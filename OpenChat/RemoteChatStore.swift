@@ -52,7 +52,8 @@ final class RemoteChatStore {
         let root = try directory ?? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
             .appendingPathComponent("OpenChat/Servers/\(Self.namespace(client.credentials.url, serverID: client.credentials.serverID))", isDirectory: true)
         let storage = try ConversationDisk(directory: root, recoverStreaming: false)
-        let loaded = try storage.load()
+        var damaged = Set<String>()
+        let loaded = try storage.load { damaged.insert($0.deletingPathExtension().lastPathComponent.lowercased()) }
         let queueURL = root.appendingPathComponent("outbox.data")
         let pending = FileManager.default.fileExists(atPath: queueURL.path)
             ? try JSONDecoder().decode([PendingSend].self, from: Data(contentsOf: queueURL)) : []
@@ -61,6 +62,20 @@ final class RemoteChatStore {
         conversations = loaded
         selectedID = loaded.first(where: { !$0.isArchived })?.id
         outbox = pending
+        if !damaged.isEmpty {
+            error = "Some saved conversations could not be read. Their files were kept aside. Synced chats will download again."
+            // Unsent messages live in the outbox, so keep their conversation visible and deliverable.
+            for send in pending where damaged.contains(send.threadID.pathID) && chat(send.threadID) == nil {
+                var replacement = Conversation()
+                replacement.id = send.threadID
+                replacement.model = send.model
+                replacement.reasoningEffort = send.reasoningEffort
+                if !send.prompt.isEmpty { replacement.title = String(send.prompt.prefix(60)) }
+                conversations.insert(replacement, at: 0)
+                rebuild(replacement.id)
+            }
+            if selectedID == nil { selectedID = conversations.first(where: { !$0.isArchived })?.id }
+        }
     }
     static func namespace(_ url: URL, serverID: UUID? = nil) -> String {
         SHA256.hash(data: Data((url.absoluteString + (serverID?.pathID ?? "")).utf8)).map { String(format: "%02x", $0) }.joined()

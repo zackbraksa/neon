@@ -50,4 +50,21 @@ final class OpenChatTests: XCTestCase {
         try disk.delete(first.id)
         XCTAssertEqual(try disk.load().map(\.id), [second.id])
     }
+    @MainActor func testDamagedConversationFileIsKeptAsideAndOthersStillLoad() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = try ConversationDisk(directory: directory)
+        let healthy = Conversation()
+        try disk.save(healthy)
+        let damaged = Data("{\"id\":".utf8)
+        try damaged.write(to: directory.appendingPathComponent("\(UUID()).json"))
+
+        let store = DirectChatStore(storage: disk)
+        XCTAssertEqual(store.conversations.map(\.id), [healthy.id])
+        XCTAssertNotNil(store.error)
+        let aside = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension.hasPrefix("corrupt-") }
+        XCTAssertEqual(try aside.map { try Data(contentsOf: $0) }, [damaged])
+        XCTAssertNil(DirectChatStore(storage: disk).error)
+    }
 }

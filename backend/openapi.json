@@ -762,7 +762,7 @@
       },
       "get": {
         "summary": "Read a conversation and its jobs",
-        "description": "Archived conversations are read-only and require includeArchived=true. This flag never enables mutation or resumes work.",
+        "description": "Archived conversations are read-only and require includeArchived=true. This flag never enables mutation or resumes work. Queued turns removed by the client are omitted from jobs.",
         "security": [
           {
             "bearerAuth": []
@@ -1986,7 +1986,7 @@
     "/v1/threads/{id}/fork": {
       "post": {
         "summary": "Fork a conversation while preserving prior images",
-        "description": "The original conversation remains unchanged. Prior completed or partial turns retain their images. The edited turn inherits target images when images is omitted; explicit [] removes them and a nonempty array replaces them. Empty prompt requires resulting images. Maximum JSON body is 12 MiB. An existing branch or job ID returns 409; fetch the deterministic branch and compare the immutable prompt and images before considering retry recovery successful.",
+        "description": "The original conversation remains unchanged. The branch title is the source title with an \" · edited\" suffix, shortened to fit 200 UTF-16 code units. Prior completed or partial turns retain their images. The edited turn inherits target images when images is omitted; explicit [] removes them and a nonempty array replaces them. Empty prompt requires resulting images. Maximum JSON body is 12 MiB. An existing branch or job ID returns 409; fetch the deterministic branch and compare the immutable prompt and images before considering retry recovery successful.",
         "security": [
           {
             "bearerAuth": []
