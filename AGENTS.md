@@ -10,7 +10,7 @@ DirectChatStore owns direct mode; RemoteChatStore owns backend sync and the dura
 - Keep changes scoped, preserve unrelated edits, and use project-local tooling and lockfiles.
 - Verify the affected behavior before delivery. For substantial changes, use specialist planning, independent review and functional QA. Keep simple work with one agent.
 - Prefer the in-app Browser for web QA. Boot simulators on demand and shut down only the devices you booted.
-- Use `gh` for GitHub operations and verify the active identity is `zackbraksa`, including the identity used for pushes. External writes and deployments require authorization for the action and target.
+- Run GitHub CLI commands as `gh-as zackbraksa <command>`. Git pull and push already use `zackbraksa` through the Git config. Do not run `gh auth switch`. External writes and deployments require authorization for the action and target.
 
 ## App icons
 
